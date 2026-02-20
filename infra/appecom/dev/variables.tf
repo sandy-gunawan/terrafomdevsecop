@@ -100,3 +100,53 @@ variable "enable_crm_cosmosdb" {
   type        = bool
   default     = false
 }
+
+variable "enable_ecommerce_postgresql" {
+  description = "Deploy PostgreSQL for Ecommerce team"
+  type        = bool
+  default     = false
+}
+
+variable "enable_crm_postgresql" {
+  description = "Deploy PostgreSQL for CRM team"
+  type        = bool
+  default     = false
+}
+
+variable "postgresql_admin_login" {
+  description = "PostgreSQL administrator login"
+  type        = string
+  default     = "pgadmin"
+  sensitive   = true
+}
+
+variable "postgresql_admin_password" {
+  description = "PostgreSQL administrator password"
+  type        = string
+  default     = "P@ssw0rd123!ChangeMe"
+  sensitive   = true
+}
+
+variable "postgresql_version" {
+  description = "PostgreSQL version"
+  type        = string
+  default     = "16"
+}
+
+variable "postgresql_sku_name" {
+  description = "PostgreSQL SKU name (e.g., B_Standard_B1ms, GP_Standard_D2s_v3)"
+  type        = string
+  default     = "B_Standard_B1ms"
+}
+
+variable "postgresql_storage_mb" {
+  description = "PostgreSQL storage size in MB"
+  type        = number
+  default     = 32768
+}
+
+variable "postgresql_backup_retention_days" {
+  description = "PostgreSQL backup retention period in days (7-35)"
+  type        = number
+  default     = 7
+}

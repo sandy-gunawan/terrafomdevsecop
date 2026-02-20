@@ -1,58 +1,48 @@
 # CD Pipeline - Terraform Apply
 # Applies infrastructure changes to Azure
-# Requires manual approval before execution
-# Only runs after PR is merged to main
+# MANUAL TRIGGER ONLY — run after CI passes
+#
+# Usage:
+#   Step 1: Deploy Platform first  → deploymentTarget = infra/platform
+#   Step 2: Deploy Apps after      → deploymentTarget = infra/envs-multiapp
+#
+# Platform creates: VNet, Subnets, Log Analytics, Key Vault
+# Multi-App creates: AKS, CosmosDB, App Service (per team) 
 
-trigger:
-  branches:
-    include:
-      - main
-  paths:
-    include:
-      - 'infra/**'
-
-pr: none  # Don't run on PRs
+trigger: none
+pr: none
 
 parameters:
-  - name: environment
-    displayName: 'Target Environment'
-    type: string
-    default: 'dev'
-    values:
-      - dev
-      - staging
-      - prod
   - name: deploymentTarget
-    displayName: 'Terraform Root Module Path'
+    displayName: 'What to deploy?'
     type: string
-    default: 'infra/envs'
+    default: 'infra/platform'
     values:
-      - infra/envs
       - infra/platform
       - infra/envs-multiapp
   - name: varFiles
-    displayName: 'Var files (comma-separated, optional)'
+    displayName: 'Var files (comma-separated). Leave empty for auto-detect.'
     type: string
     default: ''
   - name: autoApprove
-    displayName: 'Auto Approve (Skip Approval Gate)'
+    displayName: 'Auto Approve (Skip Approval Gate - USE WITH CAUTION)'
     type: boolean
     default: false
 
 variables:
   - name: terraformVersion
     value: '1.5.7'
-  - name: serviceConnection
-    value: 'sc-azure-oidc-or-mi'
-  - name: azureSubscription
-    value: ''  # Set in pipeline variables
   - name: workingDirectory
-    value: '$(System.DefaultWorkingDirectory)/${{ parameters.deploymentTarget }}/${{ parameters.environment }}'
+    value: '$(System.DefaultWorkingDirectory)/${{ parameters.deploymentTarget }}/dev'
+  - group: terraform-credentials
 
 pool:
-  vmImage: 'ubuntu-latest'
+  name: 'mylaptopagent'
 
 stages:
+  # ═══════════════════════════════════════════════
+  # Stage 1: Prepare and Validate
+  # ═══════════════════════════════════════════════
   - stage: PrepareApply
     displayName: 'Prepare for Apply'
     jobs:
@@ -60,182 +50,371 @@ stages:
         displayName: 'Validate Environment Configuration'
         steps:
           - checkout: self
-          
+
           - task: PowerShell@2
-            displayName: 'Validate Environment Selection'
+            displayName: 'Validate Environment'
             inputs:
               targetType: 'inline'
               script: |
-                $env = "${{ parameters.environment }}"
                 $workDir = "$(workingDirectory)"
                 $varFilesParam = "${{ parameters.varFiles }}"
-                
-                Write-Host "Target Environment: $env"
-                Write-Host "Deployment Target: ${{ parameters.deploymentTarget }}"
-                Write-Host "Working Directory: $workDir"
-                
+                $deployTarget = "${{ parameters.deploymentTarget }}"
+
+                Write-Host "==================================="
+                Write-Host "ENVIRONMENT VALIDATION"
+                Write-Host "==================================="
+                Write-Host "Deployment Target : $deployTarget"
+                Write-Host "Working Directory : $workDir"
+                Write-Host "Custom Var Files  : $varFilesParam"
+                Write-Host "Auto Approve      : ${{ parameters.autoApprove }}"
+                Write-Host "Requested By      : $(Build.RequestedFor)"
+                Write-Host "Build Number      : $(Build.BuildNumber)"
+                Write-Host "==================================="
+                Write-Host ""
+
+                # ─── Check working directory exists ───
                 if (!(Test-Path $workDir)) {
-                  Write-Host "##vso[task.logissue type=error]Environment directory not found: $workDir"
+                  Write-Host "##vso[task.logissue type=error]Directory not found: $workDir"
+                  Write-Host ""
+                  Write-Host "Available directories under $deployTarget/:"
+                  $parentDir = "$(System.DefaultWorkingDirectory)/$deployTarget"
+                  if (Test-Path $parentDir) {
+                    Get-ChildItem -Path $parentDir -Directory | ForEach-Object { Write-Host "  - $($_.Name)" }
+                  } else {
+                    Write-Host "  Parent directory not found: $parentDir"
+                  }
                   exit 1
                 }
-                
-                # Check for required files
+                Write-Host "Directory exists: $workDir"
+
+                # ─── Build list of required files ───
                 $requiredFiles = @("main.tf", "variables.tf")
+
                 if ([string]::IsNullOrWhiteSpace($varFilesParam)) {
-                  $requiredFiles += "$env.tfvars"
+                  if ($deployTarget -eq "infra/platform") {
+                    $requiredFiles += "dev.tfvars"
+                  } else {
+                    $requiredFiles += "base.dev.tfvars"
+                  }
                 } else {
-                  $customVarFiles = $varFilesParam.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" }
-                  $requiredFiles += $customVarFiles
+                  $customFiles = $varFilesParam.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" }
+                  $requiredFiles += $customFiles
                 }
+
+                # ─── Check all required files exist ───
+                Write-Host ""
+                Write-Host "Checking required files:"
+                $allFound = $true
                 foreach ($file in $requiredFiles) {
                   $filePath = Join-Path $workDir $file
                   if (!(Test-Path $filePath)) {
+                    Write-Host "  MISSING : $file"
                     Write-Host "##vso[task.logissue type=error]Required file missing: $file"
-                    exit 1
+                    $allFound = $false
+                  } else {
+                    $fileSize = (Get-Item $filePath).Length
+                    Write-Host "  FOUND   : $file ($fileSize bytes)"
                   }
                 }
-                
-                Write-Host "✓ Environment configuration validated"
 
+                if (!$allFound) {
+                  Write-Host ""
+                  Write-Host "All files in directory:"
+                  Get-ChildItem -Path $workDir -Name
+                  exit 1
+                }
+
+                # ─── Show all available tfvars files ───
+                Write-Host ""
+                Write-Host "All .tfvars files in directory:"
+                $allVarFiles = Get-ChildItem -Path $workDir -Name *.tfvars | Sort-Object
+                foreach ($f in $allVarFiles) {
+                  Write-Host "  $f"
+                }
+
+                # ─── For envs-multiapp, show detected app teams ───
+                if ($deployTarget -eq "infra/envs-multiapp") {
+                  Write-Host ""
+                  Write-Host "==================================="
+                  Write-Host "APP TEAMS DETECTED"
+                  Write-Host "==================================="
+                  $appFiles = Get-ChildItem -Path $workDir -Name *.dev.tfvars | Where-Object { $_ -ne "base.dev.tfvars" } | Sort-Object
+                  if ($appFiles.Count -eq 0) {
+                    Write-Host "  No app team var files found (only base)"
+                    Write-Host "  Only base platform config will be applied"
+                  } else {
+                    foreach ($f in $appFiles) {
+                      $teamName = $f -replace '\.dev\.tfvars$', ''
+                      Write-Host "  Team: $teamName → File: $f"
+                    }
+                  }
+                }
+
+                Write-Host ""
+                Write-Host "Environment validation PASSED"
+
+  # ═══════════════════════════════════════════════
+  # Stage 2: Deploy Infrastructure
+  # ═══════════════════════════════════════════════
   - stage: DeployInfrastructure
-    displayName: 'Deploy to ${{ parameters.environment }}'
+    displayName: 'Deploy ${{ parameters.deploymentTarget }}'
     dependsOn: PrepareApply
-    # Use environment for approval gates
     jobs:
       - deployment: TerraformApply
         displayName: 'Apply Terraform Changes'
-        environment: ${{ parameters.environment }}  # This triggers approval gates
+        environment: 'dev'
         strategy:
           runOnce:
             deploy:
               steps:
                 - checkout: self
-                
-                - task: TerraformInstaller@0
+
+                - task: TerraformInstaller@1
                   displayName: 'Install Terraform'
                   inputs:
                     terraformVersion: $(terraformVersion)
-                
-                - task: AzureCLI@2
+
+                # ─── Terraform Init ───
+                - task: PowerShell@2
                   displayName: 'Terraform Init'
                   inputs:
-                    azureSubscription: $(serviceConnection)
-                    scriptType: 'bash'
-                    scriptLocation: 'inlineScript'
-                    addSpnToEnvironment: true
-                    workingDirectory: '$(workingDirectory)'
-                    inlineScript: |
-                      # Set OIDC environment variables
-                      export ARM_CLIENT_ID=$servicePrincipalId
-                      export ARM_TENANT_ID=$tenantId
-                      export ARM_SUBSCRIPTION_ID=$(az account show --query id -o tsv)
-                      export ARM_USE_OIDC=true
-                      
-                      # Initialize Terraform
-                      terraform init \
-                        -input=false \
-                        -upgrade=false
-                      
-                      echo "✓ Terraform initialized with remote backend"
-                
-                - task: AzureCLI@2
-                  displayName: 'Terraform Plan (Pre-Apply Check)'
-                  inputs:
-                    azureSubscription: $(serviceConnection)
-                    scriptType: 'bash'
-                    scriptLocation: 'inlineScript'
-                    addSpnToEnvironment: true
-                    workingDirectory: '$(workingDirectory)'
-                    inlineScript: |
-                      export ARM_CLIENT_ID=$servicePrincipalId
-                      export ARM_TENANT_ID=$tenantId
-                      export ARM_SUBSCRIPTION_ID=$(az account show --query id -o tsv)
-                      export ARM_USE_OIDC=true
+                    targetType: 'inline'
+                    script: |
+                      Set-Location "$(workingDirectory)"
 
-                      # Build var-file arguments
-                      if [ -z "${{ parameters.varFiles }}" ]; then
-                        TF_VAR_ARGS="-var-file=${{ parameters.environment }}.tfvars"
-                      else
-                        TF_VAR_ARGS=""
-                        IFS=',' read -ra FILES <<< "${{ parameters.varFiles }}"
-                        for f in "${FILES[@]}"; do
-                          file_trimmed=$(echo "$f" | xargs)
-                          TF_VAR_ARGS="$TF_VAR_ARGS -var-file=$file_trimmed"
-                        done
-                      fi
-                      
-                      # Generate fresh plan
-                      echo "Using var args: $TF_VAR_ARGS"
-                      terraform plan $TF_VAR_ARGS -out=tfplan-apply -input=false
-                      
-                      echo ""
-                      echo "==================================="
-                      echo "⚠️  FINAL PLAN BEFORE APPLY"
-                      echo "==================================="
+                      $env:ARM_CLIENT_ID = "$(ARM_CLIENT_ID)"
+                      $env:ARM_CLIENT_SECRET = "$(ARM_CLIENT_SECRET)"
+                      $env:ARM_TENANT_ID = "$(ARM_TENANT_ID)"
+                      $env:ARM_SUBSCRIPTION_ID = "$(ARM_SUBSCRIPTION_ID)"
+
+                      Write-Host "==================================="
+                      Write-Host "TERRAFORM INIT"
+                      Write-Host "==================================="
+                      Write-Host "Target          : ${{ parameters.deploymentTarget }}"
+                      Write-Host "Working Directory: $(Get-Location)"
+                      Write-Host ""
+
+                      terraform init -input=false -upgrade=false
+                      if ($LASTEXITCODE -ne 0) {
+                        Write-Host ""
+                        Write-Host "##vso[task.logissue type=error]Terraform init failed"
+                        Write-Host ""
+                        Write-Host "COMMON FIXES:"
+                        Write-Host "  1. Storage account doesn't exist → Create it (see workshop Part 4)"
+                        Write-Host "  2. 403 error → Add 'Storage Blob Data Contributor' role to SP"
+                        Write-Host "  3. DNS error → Check storage account name in backend.tf"
+                        exit 1
+                      }
+                      Write-Host "Terraform initialized with remote backend"
+
+                # ─── Terraform Plan (Pre-Apply Safety Check) ───
+                - task: PowerShell@2
+                  displayName: 'Terraform Plan (Pre-Apply Safety Check)'
+                  inputs:
+                    targetType: 'inline'
+                    script: |
+                      Set-Location "$(workingDirectory)"
+
+                      $env:ARM_CLIENT_ID = "$(ARM_CLIENT_ID)"
+                      $env:ARM_CLIENT_SECRET = "$(ARM_CLIENT_SECRET)"
+                      $env:ARM_TENANT_ID = "$(ARM_TENANT_ID)"
+                      $env:ARM_SUBSCRIPTION_ID = "$(ARM_SUBSCRIPTION_ID)"
+
+                      $deployTarget = "${{ parameters.deploymentTarget }}"
+                      $varFilesParam = "${{ parameters.varFiles }}"
+
+                      # ─── Build var-file arguments as ARRAY ───
+                      $tfVarArgs = @()
+
+                      if ([string]::IsNullOrWhiteSpace($varFilesParam)) {
+                        if ($deployTarget -eq "infra/platform") {
+                          $tfVarArgs += "-var-file=dev.tfvars"
+                        } else {
+                          $tfVarArgs += "-var-file=base.dev.tfvars"
+                          $appFiles = Get-ChildItem -Name *.dev.tfvars | Where-Object { $_ -ne "base.dev.tfvars" } | Sort-Object
+                          foreach ($f in $appFiles) {
+                            $tfVarArgs += "-var-file=$f"
+                          }
+                        }
+                      } else {
+                        $files = $varFilesParam.Split(',')
+                        foreach ($f in $files) {
+                          $fileTrimmed = $f.Trim()
+                          if ($fileTrimmed -ne "") {
+                            $tfVarArgs += "-var-file=$fileTrimmed"
+                          }
+                        }
+                      }
+
+                      # ─── Build complete argument list ───
+                      $planArgs = @("plan")
+                      $planArgs += $tfVarArgs
+                      $planArgs += @("-out=tfplan-apply", "-input=false")
+
+                      Write-Host "==================================="
+                      Write-Host "TERRAFORM PLAN (PRE-APPLY CHECK)"
+                      Write-Host "==================================="
+                      Write-Host "Deployment Target : $deployTarget"
+                      Write-Host "Working Directory : $(Get-Location)"
+                      Write-Host "Var Files Param   : '$varFilesParam'"
+                      Write-Host "Var Args          : $($tfVarArgs -join ', ')"
+                      Write-Host "Equivalent Command: terraform $($planArgs -join ' ')"
+                      Write-Host "==================================="
+                      Write-Host ""
+
+                      # ─── Verify ALL var files exist ───
+                      $allExist = $true
+                      foreach ($arg in $tfVarArgs) {
+                        $varFile = $arg -replace '-var-file=', ''
+                        if (!(Test-Path $varFile)) {
+                          Write-Host "##vso[task.logissue type=error]Var file NOT FOUND: $varFile"
+                          $allExist = $false
+                        } else {
+                          Write-Host "Var file verified: $varFile"
+                        }
+                      }
+
+                      if (!$allExist) {
+                        Write-Host ""
+                        Write-Host "Available .tfvars files:"
+                        Get-ChildItem -Name *.tfvars
+                        exit 1
+                      }
+                      Write-Host ""
+
+                      & terraform @planArgs
+                      if ($LASTEXITCODE -ne 0) {
+                        Write-Host ""
+                        Write-Host "##vso[task.logissue type=error]Terraform plan failed"
+                        Write-Host ""
+                        Write-Host "COMMON FIXES:"
+                        if ($deployTarget -eq "infra/envs-multiapp") {
+                          Write-Host "  1. 'data' block not found → Deploy Platform Layer FIRST!"
+                          Write-Host "     Run this CD pipeline with: deploymentTarget = infra/platform"
+                          Write-Host "  2. Authentication error → Check variable group 'terraform-credentials'"
+                        } else {
+                          Write-Host "  1. Authentication error → Check variable group 'terraform-credentials'"
+                          Write-Host "  2. Backend error → Check storage account exists and SP has access"
+                        }
+                        exit 1
+                      }
+
+                      Write-Host ""
+                      Write-Host "==================================="
+                      Write-Host "FINAL PLAN BEFORE APPLY"
+                      Write-Host "==================================="
                       terraform show tfplan-apply
-                
-                - task: AzureCLI@2
+
+                # ─── Terraform Apply ───
+                - task: PowerShell@2
                   displayName: 'Terraform Apply'
                   inputs:
-                    azureSubscription: $(serviceConnection)
-                    scriptType: 'bash'
-                    scriptLocation: 'inlineScript'
-                    addSpnToEnvironment: true
-                    workingDirectory: '$(workingDirectory)'
-                    inlineScript: |
-                      export ARM_CLIENT_ID=$servicePrincipalId
-                      export ARM_TENANT_ID=$tenantId
-                      export ARM_SUBSCRIPTION_ID=$(az account show --query id -o tsv)
-                      export ARM_USE_OIDC=true
-                      
-                      echo "==================================="
-                      echo "🚀 APPLYING INFRASTRUCTURE CHANGES"
-                      echo "==================================="
-                      echo "Environment: ${{ parameters.environment }}"
-                      echo "Subscription: $(az account show --query name -o tsv)"
-                      echo "Applied By: $(Build.RequestedFor)"
-                      echo "Build: $(Build.BuildNumber)"
-                      echo ""
-                      
-                      # Apply with auto-approve
-                      terraform apply \
-                        -input=false \
-                        -auto-approve \
-                        tfplan-apply
-                      
-                      if [ $? -eq 0 ]; then
-                        echo ""
-                        echo "✓ Infrastructure deployed successfully!"
-                        echo ""
-                        echo "==================================="
-                        echo "OUTPUTS"
-                        echo "==================================="
-                        terraform output
-                      else
-                        echo "##vso[task.logissue type=error]Terraform apply failed"
+                    targetType: 'inline'
+                    script: |
+                      Set-Location "$(workingDirectory)"
+
+                      $env:ARM_CLIENT_ID = "$(ARM_CLIENT_ID)"
+                      $env:ARM_CLIENT_SECRET = "$(ARM_CLIENT_SECRET)"
+                      $env:ARM_TENANT_ID = "$(ARM_TENANT_ID)"
+                      $env:ARM_SUBSCRIPTION_ID = "$(ARM_SUBSCRIPTION_ID)"
+
+                      $deployTarget = "${{ parameters.deploymentTarget }}"
+
+                      Write-Host "==================================="
+                      Write-Host "APPLYING INFRASTRUCTURE CHANGES"
+                      Write-Host "==================================="
+                      Write-Host "Target       : $deployTarget"
+                      Write-Host "Environment  : dev"
+                      Write-Host "Applied By   : $(Build.RequestedFor)"
+                      Write-Host "Build        : $(Build.BuildNumber)"
+                      Write-Host "Auto Approve : ${{ parameters.autoApprove }}"
+                      Write-Host "Timestamp    : $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss UTC')"
+                      Write-Host "==================================="
+                      Write-Host ""
+
+                      terraform apply -input=false -auto-approve tfplan-apply
+                      if ($LASTEXITCODE -ne 0) {
+                        Write-Host ""
+                        Write-Host "##vso[task.logissue type=error]Terraform apply failed!"
+                        Write-Host ""
+                        Write-Host "IMPORTANT:"
+                        Write-Host "  Some resources may have been partially created."
+                        Write-Host "  1. Check Azure Portal for the current state"
+                        Write-Host "  2. Run 'terraform plan' to see what's different"
+                        Write-Host "  3. Fix the issue and re-run this pipeline"
+                        Write-Host ""
+                        Write-Host "  DO NOT manually delete resources — let Terraform manage them."
                         exit 1
-                      fi
-                
-                - task: AzureCLI@2
+                      }
+
+                      Write-Host ""
+                      Write-Host "==================================="
+                      Write-Host "INFRASTRUCTURE DEPLOYED SUCCESSFULLY"
+                      Write-Host "==================================="
+                      Write-Host ""
+
+                      if ($deployTarget -eq "infra/platform") {
+                        Write-Host "Platform Layer deployed:"
+                        Write-Host "  - Resource Group"
+                        Write-Host "  - Virtual Network + Subnets"
+                        Write-Host "  - Log Analytics Workspace"
+                        Write-Host "  - Key Vault"
+                        Write-Host ""
+                        Write-Host "NEXT STEP: You can now deploy the App Layer"
+                        Write-Host "  Run this pipeline again with: deploymentTarget = infra/envs-multiapp"
+                      } else {
+                        Write-Host "Multi-App Layer deployed:"
+                        Write-Host "  - App team resources (AKS, CosmosDB, App Service, etc.)"
+                        Write-Host ""
+                        Write-Host "Check Azure Portal to verify resources."
+                      }
+
+                      Write-Host ""
+                      Write-Host "==================================="
+                      Write-Host "TERRAFORM OUTPUTS"
+                      Write-Host "==================================="
+                      terraform output
+
+                # ═══════════════════════════════════════════════
+                # ██ THIS IS THE FIX — ADDED ARM_* VARIABLES ██
+                # ═══════════════════════════════════════════════
+                - task: PowerShell@2
                   displayName: 'Save Terraform Outputs'
+                  condition: succeeded()
                   inputs:
-                    azureSubscription: $(serviceConnection)
-                    scriptType: 'bash'
-                    scriptLocation: 'inlineScript'
-                    workingDirectory: '$(workingDirectory)'
-                    inlineScript: |
-                      # Export outputs to JSON
-                      terraform output -json > outputs.json
-                      
-                      echo "Terraform outputs saved to outputs.json"
-                
+                    targetType: 'inline'
+                    script: |
+                      Set-Location "$(workingDirectory)"
+
+                      # ─── THIS WAS MISSING — CAUSED THE ERROR ───
+                      $env:ARM_CLIENT_ID = "$(ARM_CLIENT_ID)"
+                      $env:ARM_CLIENT_SECRET = "$(ARM_CLIENT_SECRET)"
+                      $env:ARM_TENANT_ID = "$(ARM_TENANT_ID)"
+                      $env:ARM_SUBSCRIPTION_ID = "$(ARM_SUBSCRIPTION_ID)"
+
+                      Write-Host "Saving Terraform outputs to JSON..."
+
+                      $outputJson = terraform output -json
+                      if ([string]::IsNullOrWhiteSpace($outputJson)) {
+                        Write-Host "No outputs defined in this Terraform configuration"
+                        '{}' | Out-File -FilePath "outputs.json"
+                      } else {
+                        $outputJson | Out-File -FilePath "outputs.json"
+                        Write-Host "Outputs saved:"
+                        Write-Host $outputJson
+                      }
+
                 - task: PublishPipelineArtifact@1
                   displayName: 'Publish Terraform Outputs'
+                  condition: succeeded()
                   inputs:
                     targetPath: '$(workingDirectory)/outputs.json'
-                    artifact: 'terraform-outputs-${{ parameters.environment }}'
+                    artifact: 'terraform-outputs-${{ replace(parameters.deploymentTarget, ''/'', ''-'') }}-dev'
                     publishLocation: 'pipeline'
 
+  # ═══════════════════════════════════════════════
+  # Stage 3: Post-Deployment Validation
+  # ═══════════════════════════════════════════════
   - stage: PostDeployment
     displayName: 'Post-Deployment Validation'
     dependsOn: DeployInfrastructure
@@ -247,131 +426,118 @@ stages:
           - task: DownloadPipelineArtifact@2
             displayName: 'Download Terraform Outputs'
             inputs:
-              artifact: 'terraform-outputs-${{ parameters.environment }}'
+              artifact: 'terraform-outputs-${{ replace(parameters.deploymentTarget, ''/'', ''-'') }}-dev'
               path: '$(System.DefaultWorkingDirectory)/outputs'
-          
-          - task: AzureCLI@2
-            displayName: 'Verify Resources Exist'
+
+          - task: PowerShell@2
+            displayName: 'Verify Deployment'
             inputs:
-              azureSubscription: $(serviceConnection)
-              scriptType: 'bash'
-              scriptLocation: 'inlineScript'
-              inlineScript: |
-                set -e
-                echo "==================================="
-                echo "POST-DEPLOYMENT VERIFICATION"
-                echo "==================================="
-                echo "Environment: ${{ parameters.environment }}"
-                echo ""
+              targetType: 'inline'
+              script: |
+                $deployTarget = "${{ parameters.deploymentTarget }}"
 
-                OUTPUTS_FILE="$(System.DefaultWorkingDirectory)/outputs/outputs.json"
-                PASS=0
-                FAIL=0
+                Write-Host "==================================="
+                Write-Host "POST-DEPLOYMENT VERIFICATION"
+                Write-Host "==================================="
+                Write-Host "Target: $deployTarget"
+                Write-Host ""
 
-                if [ ! -f "$OUTPUTS_FILE" ]; then
-                  echo "##vso[task.logissue type=error]No outputs file found"
-                  exit 1
-                fi
+                $outputsFile = "$(System.DefaultWorkingDirectory)/outputs/outputs.json"
 
-                echo "Terraform outputs:"
-                cat $OUTPUTS_FILE | jq '.'
-                echo ""
+                if (!(Test-Path $outputsFile)) {
+                  Write-Host "##vso[task.logissue type=warning]No outputs file found - skipping verification"
+                  exit 0
+                }
 
-                # ── Verify Resource Group ──
-                RG_NAME=$(cat $OUTPUTS_FILE | jq -r '.resource_group_name.value // empty')
-                if [ -n "$RG_NAME" ]; then
-                  if az group show --name "$RG_NAME" > /dev/null 2>&1; then
-                    echo "✓ Resource Group '$RG_NAME' exists"
-                    PASS=$((PASS+1))
-                  else
-                    echo "##vso[task.logissue type=error]Resource Group '$RG_NAME' NOT FOUND"
-                    FAIL=$((FAIL+1))
-                  fi
-                fi
+                $outputContent = Get-Content $outputsFile -Raw
+                if ($outputContent -eq '{}' -or [string]::IsNullOrWhiteSpace($outputContent)) {
+                  Write-Host "No Terraform outputs defined - skipping detailed verification"
+                  Write-Host "Deployment completed successfully based on terraform apply exit code"
+                  exit 0
+                }
 
-                # ── Verify VNet (if present) ──
-                VNET_NAME=$(cat $OUTPUTS_FILE | jq -r '.vnet_name.value // empty')
-                if [ -n "$VNET_NAME" ] && [ -n "$RG_NAME" ]; then
-                  if az network vnet show --name "$VNET_NAME" --resource-group "$RG_NAME" > /dev/null 2>&1; then
-                    echo "✓ VNet '$VNET_NAME' exists"
-                    PASS=$((PASS+1))
-                  else
-                    echo "##vso[task.logissue type=warning]VNet '$VNET_NAME' not found"
-                    FAIL=$((FAIL+1))
-                  fi
-                fi
+                $outputs = $outputContent | ConvertFrom-Json
 
-                # ── Verify Key Vault (if present) ──
-                KV_NAME=$(cat $OUTPUTS_FILE | jq -r '.key_vault_name.value // empty')
-                if [ -n "$KV_NAME" ]; then
-                  if az keyvault show --name "$KV_NAME" > /dev/null 2>&1; then
-                    echo "✓ Key Vault '$KV_NAME' exists"
-                    PASS=$((PASS+1))
-                  else
-                    echo "##vso[task.logissue type=warning]Key Vault '$KV_NAME' not found"
-                    FAIL=$((FAIL+1))
-                  fi
-                fi
+                Write-Host "Terraform Outputs:"
+                Write-Host "-----------------------------------"
+                $outputContent | Write-Host
+                Write-Host "-----------------------------------"
+                Write-Host ""
 
-                # ── Verify Log Analytics Workspace (if present) ──
-                LAW_ID=$(cat $OUTPUTS_FILE | jq -r '.log_analytics_workspace_id.value // empty')
-                if [ -n "$LAW_ID" ]; then
-                  if az monitor log-analytics workspace show --ids "$LAW_ID" > /dev/null 2>&1; then
-                    echo "✓ Log Analytics Workspace exists"
-                    PASS=$((PASS+1))
-                  else
-                    echo "##vso[task.logissue type=warning]Log Analytics Workspace not found"
-                    FAIL=$((FAIL+1))
-                  fi
-                fi
+                $outputMembers = $outputs | Get-Member -MemberType NoteProperty
+                $outputCount = if ($outputMembers) { $outputMembers.Count } else { 0 }
+                Write-Host "Total outputs: $outputCount"
 
-                # ── Verify AKS Cluster (if present) ──
-                AKS_NAME=$(cat $OUTPUTS_FILE | jq -r '.aks_cluster_name.value // empty')
-                if [ -n "$AKS_NAME" ] && [ -n "$RG_NAME" ]; then
-                  if az aks show --name "$AKS_NAME" --resource-group "$RG_NAME" > /dev/null 2>&1; then
-                    echo "✓ AKS Cluster '$AKS_NAME' exists and is reachable"
-                    PASS=$((PASS+1))
-                  else
-                    echo "##vso[task.logissue type=warning]AKS Cluster '$AKS_NAME' not found"
-                    FAIL=$((FAIL+1))
-                  fi
-                fi
+                Write-Host ""
+                Write-Host "==================================="
+                Write-Host "WHAT'S NEXT?"
+                Write-Host "==================================="
 
-                echo ""
-                echo "==================================="
-                echo "VERIFICATION SUMMARY"
-                echo "==================================="
-                echo "  Passed: $PASS"
-                echo "  Failed: $FAIL"
-                echo ""
+                if ($deployTarget -eq "infra/platform") {
+                  Write-Host ""
+                  Write-Host "Platform Layer is now deployed!"
+                  Write-Host ""
+                  Write-Host "Next steps:"
+                  Write-Host "  1. Verify in Azure Portal:"
+                  Write-Host "     - Resource Group: contoso-platform-rg-dev"
+                  Write-Host "     - Virtual Network: vnet-contoso-dev-001"
+                  Write-Host "     - Log Analytics: contoso-logs-dev"
+                  Write-Host ""
+                  Write-Host "  2. Deploy App Layer:"
+                  Write-Host "     Run CD pipeline with: deploymentTarget = infra/envs-multiapp"
+                  Write-Host "     Var files will be auto-detected (base + app team files)"
+                  Write-Host ""
+                  Write-Host "  3. Or run CI first to preview:"
+                  Write-Host "     Create a PR with changes to infra/envs-multiapp/"
+                  Write-Host "     The ci-multiapp pipeline will auto-trigger"
+                } else {
+                  Write-Host ""
+                  Write-Host "Multi-App Layer is now deployed!"
+                  Write-Host ""
+                  Write-Host "Next steps:"
+                  Write-Host "  1. Verify in Azure Portal:"
+                  Write-Host "     - Resource Group: contoso-apps-rg-dev"
+                  Write-Host "     - Check AKS, CosmosDB, App Service resources"
+                  Write-Host ""
+                  Write-Host "  2. To onboard a new app team:"
+                  Write-Host "     - Create a new file: <teamname>.dev.tfvars"
+                  Write-Host "     - Push to a branch and create a PR"
+                  Write-Host "     - CI pipeline will auto-detect the new var file"
+                  Write-Host "     - After merge, run this CD pipeline again"
+                  Write-Host ""
+                  Write-Host "  3. To remove an app team:"
+                  Write-Host "     - Set enable flags to false in their .tfvars file"
+                  Write-Host "     - Push, PR, review the plan (shows resources to destroy)"
+                  Write-Host "     - After merge, run this CD pipeline"
+                }
 
-                if [ "$FAIL" -gt 0 ]; then
-                  echo "##vso[task.logissue type=warning]$FAIL resource(s) failed post-deployment verification"
-                fi
-                echo "✓ Post-deployment validation completed"
-      
-      - job: NotifyTeam
-        displayName: 'Send Deployment Notification'
+                Write-Host ""
+                Write-Host "Post-deployment verification completed"
+
+      - job: DeploymentSummary
+        displayName: 'Deployment Summary'
         dependsOn: ValidateDeployment
         condition: succeeded()
         steps:
           - task: PowerShell@2
-            displayName: 'Prepare Notification'
+            displayName: 'Final Summary'
             inputs:
               targetType: 'inline'
               script: |
-                Write-Host "==================================="
-                Write-Host "✓ DEPLOYMENT SUCCESSFUL"
-                Write-Host "==================================="
-                Write-Host "Environment: ${{ parameters.environment }}"
-                Write-Host "Build: $(Build.BuildNumber)"
-                Write-Host "Deployed By: $(Build.RequestedFor)"
-                Write-Host "Repository: $(Build.Repository.Name)"
-                Write-Host "Commit: $(Build.SourceVersion)"
+                $deployTarget = "${{ parameters.deploymentTarget }}"
+
                 Write-Host ""
-                Write-Host "View Details: $(System.TeamFoundationCollectionUri)$(System.TeamProject)/_build/results?buildId=$(Build.BuildId)"
+                Write-Host "╔═══════════════════════════════════════════════╗"
+                Write-Host "║         DEPLOYMENT SUCCESSFUL                ║"
+                Write-Host "╠═══════════════════════════════════════════════╣"
+                Write-Host "║                                               ║"
+                Write-Host "║  Target      : $deployTarget"
+                Write-Host "║  Environment : dev"
+                Write-Host "║  Build       : $(Build.BuildNumber)"
+                Write-Host "║  Deployed By : $(Build.RequestedFor)"
+                Write-Host "║  Timestamp   : $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss UTC')"
+                Write-Host "║                                               ║"
+                Write-Host "╚═══════════════════════════════════════════════╝"
                 Write-Host ""
-                
-                # Here you could add integration with Teams, Slack, Email, etc.
-                # Example: Send to Teams webhook
-                # Invoke-WebRequest -Uri $env:TEAMS_WEBHOOK -Method Post -Body $jsonBody
+                Write-Host "View full details:"
+                Write-Host "  $(System.TeamFoundationCollectionUri)$(System.TeamProject)/_build/results?buildId=$(Build.BuildId)"

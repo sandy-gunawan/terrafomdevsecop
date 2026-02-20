@@ -1,0 +1,378 @@
+# CI Pipeline - Multi-App Layer
+# Triggers when app team files change (ecommerce, crm, etc.)
+# Requires: Platform Layer must be deployed first!
+
+trigger: none
+
+pr: none
+
+parameters:
+  - name: varFiles
+    displayName: 'Var files (comma-separated)'
+    type: string
+    default: ''
+    #default: 'base.dev.tfvars'
+
+variables:
+  - name: terraformVersion
+    value: '1.5.7'
+  - name: workingDirectory
+    value: '$(System.DefaultWorkingDirectory)/infra/appecom/dev'
+    #value: '$(System.DefaultWorkingDirectory)/${{ parameters.deploymentTarget }}/${{ parameters.environment }}'
+  - group: terraform-credentials
+
+pool:
+  name: 'mylaptopagent'
+
+stages:
+  # ─── Stage 1: Validate ───
+  - stage: Validate
+    displayName: 'Terraform Validation (Multi-App)'
+    jobs:
+      - job: TerraformFormat
+        displayName: 'Check Terraform Format'
+        steps:
+          - checkout: self
+
+          - task: TerraformInstaller@1
+            displayName: 'Install Terraform'
+            inputs:
+              terraformVersion: $(terraformVersion)
+
+          - task: PowerShell@2
+            displayName: 'Check Terraform Format'
+            inputs:
+              targetType: 'inline'
+              script: |
+                Write-Host "==================================="
+                Write-Host "FORMAT CHECK - Multi-App Layer"
+                Write-Host "==================================="
+
+                terraform fmt -check -recursive infra/appecom/
+                if ($LASTEXITCODE -ne 0) {
+                  Write-Host "##vso[task.logissue type=error]Terraform files are not formatted."
+                  Write-Host "Run 'terraform fmt -recursive infra/appecom/' locally to fix."
+                  exit 1
+                }
+                Write-Host "All Multi-App Terraform files are properly formatted"
+
+      - job: TerraformValidate
+        displayName: 'Validate Terraform Configuration'
+        dependsOn: TerraformFormat
+        steps:
+          - checkout: self
+
+          - task: TerraformInstaller@1
+            displayName: 'Install Terraform'
+            inputs:
+              terraformVersion: $(terraformVersion)
+
+          - task: PowerShell@2
+            displayName: 'Terraform Init (Offline)'
+            inputs:
+              targetType: 'inline'
+              script: |
+                Set-Location "$(workingDirectory)"
+
+                Write-Host "==================================="
+                Write-Host "TERRAFORM INIT - Offline Validation"
+                Write-Host "==================================="
+                Write-Host "Working Directory: $(Get-Location)"
+                Write-Host "Mode: -backend=false (no Azure connection)"
+                Write-Host ""
+
+                terraform init -backend=false -input=false
+                if ($LASTEXITCODE -ne 0) {
+                  Write-Host "##vso[task.logissue type=error]Terraform init failed"
+                  exit 1
+                }
+                Write-Host "Terraform initialized (offline mode)"
+
+          - task: PowerShell@2
+            displayName: 'Terraform Validate'
+            inputs:
+              targetType: 'inline'
+              script: |
+                Set-Location "$(workingDirectory)"
+
+                terraform validate
+                if ($LASTEXITCODE -ne 0) {
+                  Write-Host "##vso[task.logissue type=error]Terraform validation failed"
+                  exit 1
+                }
+                Write-Host "Terraform configuration is valid"
+
+  # ─── Stage 2: Plan ───
+  - stage: Plan
+    displayName: 'Terraform Plan (Multi-App)'
+    dependsOn: Validate
+    jobs:
+      - job: TerraformPlan
+        displayName: 'Generate Terraform Plan'
+        steps:
+          - checkout: self
+
+          - task: TerraformInstaller@1
+            displayName: 'Install Terraform'
+            inputs:
+              terraformVersion: $(terraformVersion)
+
+          - task: PowerShell@2
+            displayName: 'Terraform Init with Backend'
+            inputs:
+              targetType: 'inline'
+              script: |
+                Set-Location "$(workingDirectory)"
+
+                $env:ARM_CLIENT_ID = "$(ARM_CLIENT_ID)"
+                $env:ARM_CLIENT_SECRET = "$(ARM_CLIENT_SECRET)"
+                $env:ARM_TENANT_ID = "$(ARM_TENANT_ID)"
+                $env:ARM_SUBSCRIPTION_ID = "$(ARM_SUBSCRIPTION_ID)"
+
+                Write-Host "==================================="
+                Write-Host "TERRAFORM INIT - Multi-App Layer"
+                Write-Host "==================================="
+                Write-Host "Working Directory: $(Get-Location)"
+                Write-Host ""
+
+                terraform init -input=false -upgrade=false
+                if ($LASTEXITCODE -ne 0) {
+                  Write-Host "##vso[task.logissue type=error]Terraform init failed"
+                  Write-Host ""
+                  Write-Host "COMMON FIXES:"
+                  Write-Host "  1. Storage account doesn't exist → Create it first"
+                  Write-Host "  2. 403 error → Add 'Storage Blob Data Contributor' role"
+                  Write-Host "  3. DNS error → Check storage account name in backend.tf"
+                  exit 1
+                }
+                Write-Host "Terraform backend initialized"
+
+          - task: PowerShell@2
+            displayName: 'Detect and List Var Files'
+            inputs:
+              targetType: 'inline'
+              script: |
+                Set-Location "$(workingDirectory)"
+
+                Write-Host "==================================="
+                Write-Host "AVAILABLE VAR FILES"
+                Write-Host "==================================="
+                Write-Host ""
+
+                $allVarFiles = Get-ChildItem -Name *.tfvars | Sort-Object
+                foreach ($f in $allVarFiles) {
+                  Write-Host "  Found: $f"
+                }
+                Write-Host ""
+                Write-Host "Parameter varFiles: '${{ parameters.varFiles }}'"
+                Write-Host ""
+
+                # Show which app teams have config files
+                Write-Host "==================================="
+                Write-Host "APP TEAM CONFIGURATIONS DETECTED"
+                Write-Host "==================================="
+                $appFiles = Get-ChildItem -Name *.dev.tfvars | Where-Object { $_ -ne "base.dev.tfvars" }
+                if ($appFiles.Count -eq 0) {
+                  Write-Host "  No app team var files found (only base)"
+                } else {
+                  foreach ($f in $appFiles) {
+                    $teamName = $f -replace '\.dev\.tfvars$', ''
+                    Write-Host "  Team: $teamName → File: $f"
+                  }
+                }
+
+          - task: PowerShell@2
+            displayName: 'Terraform Plan'
+            inputs:
+              targetType: 'inline'
+              script: |
+                Set-Location "$(workingDirectory)"
+
+                $env:ARM_CLIENT_ID = "$(ARM_CLIENT_ID)"
+                $env:ARM_CLIENT_SECRET = "$(ARM_CLIENT_SECRET)"
+                $env:ARM_TENANT_ID = "$(ARM_TENANT_ID)"
+                $env:ARM_SUBSCRIPTION_ID = "$(ARM_SUBSCRIPTION_ID)"
+
+                # ─── Build var-file arguments as ARRAY ───
+                $varFilesParam = "${{ parameters.varFiles }}"
+                $tfVarArgs = @()
+
+                if ([string]::IsNullOrWhiteSpace($varFilesParam)) {
+                  # Default: use base + all app team files
+                  $tfVarArgs += "-var-file=base.dev.tfvars"
+                  $appFiles = Get-ChildItem -Name *.dev.tfvars | Where-Object { $_ -ne "base.dev.tfvars" } | Sort-Object
+                  foreach ($f in $appFiles) {
+                    $tfVarArgs += "-var-file=$f"
+                  }
+                } else {
+                  $files = $varFilesParam.Split(',')
+                  foreach ($f in $files) {
+                    $fileTrimmed = $f.Trim()
+                    if ($fileTrimmed -ne "") {
+                      $tfVarArgs += "-var-file=$fileTrimmed"
+                    }
+                  }
+                }
+
+                # ─── Build complete argument list ───
+                $planArgs = @("plan")
+                $planArgs += $tfVarArgs
+                $planArgs += @("-out=tfplan", "-input=false", "-detailed-exitcode")
+
+                # ─── Debug logging ───
+                Write-Host "==================================="
+                Write-Host "TERRAFORM PLAN - Multi-App Layer"
+                Write-Host "==================================="
+                Write-Host "Working Directory : $(Get-Location)"
+                Write-Host "Var Files Param   : '$varFilesParam'"
+                Write-Host "Var Args Array    : $($tfVarArgs -join ', ')"
+                Write-Host "Equivalent Command: terraform $($planArgs -join ' ')"
+                Write-Host "==================================="
+                Write-Host ""
+
+                # ─── Verify ALL var files exist ───
+                $allExist = $true
+                foreach ($arg in $tfVarArgs) {
+                  $varFile = $arg -replace '-var-file=', ''
+                  if (!(Test-Path $varFile)) {
+                    Write-Host "##vso[task.logissue type=error]Var file NOT FOUND: $varFile"
+                    $allExist = $false
+                  } else {
+                    Write-Host "Var file verified: $varFile"
+                  }
+                }
+
+                if (!$allExist) {
+                  Write-Host ""
+                  Write-Host "Available .tfvars files:"
+                  Get-ChildItem -Name *.tfvars
+                  exit 1
+                }
+                Write-Host ""
+
+                # ─── Execute using array splatting ───
+                & terraform @planArgs
+                $exitCode = $LASTEXITCODE
+
+                if ($exitCode -eq 0) {
+                  Write-Host ""
+                  Write-Host "Result: No infrastructure changes detected"
+                } elseif ($exitCode -eq 2) {
+                  Write-Host ""
+                  Write-Host "Result: Infrastructure changes detected - review plan"
+                } elseif ($exitCode -eq 1) {
+                  Write-Host ""
+                  Write-Host "##vso[task.logissue type=error]Terraform plan failed"
+                  Write-Host ""
+                  Write-Host "COMMON FIXES:"
+                  Write-Host "  1. 'data' block not found → Deploy Platform Layer first!"
+                  Write-Host "     Run CD pipeline: deploymentTarget = infra/platform"
+                  Write-Host "  2. Authentication error → Check variable group 'terraform-credentials'"
+                  Write-Host "  3. Module error → Run 'terraform init -upgrade' locally"
+                  exit 1
+                }
+
+                Write-Host ""
+                Write-Host "==================================="
+                Write-Host "PLAN SUMMARY"
+                Write-Host "==================================="
+                terraform show tfplan
+
+          - task: PublishPipelineArtifact@1
+            displayName: 'Publish Terraform Plan'
+            condition: succeeded()
+            inputs:
+              targetPath: '$(workingDirectory)/tfplan'
+              artifact: 'terraform-plan-multiapp-dev'
+              publishLocation: 'pipeline'
+
+          - task: PowerShell@2
+            displayName: 'Generate Plan Comment for PR'
+            condition: succeeded()
+            inputs:
+              targetType: 'inline'
+              script: |
+                Set-Location "$(workingDirectory)"
+
+                $planSummary = terraform show -no-color tfplan
+
+                $comment = @"
+                ## Terraform Plan Summary (Multi-App Layer)
+
+                **Environment**: dev
+                **Triggered By**: $(Build.RequestedFor)
+                **Build**: [$(Build.BuildNumber)]($(System.TeamFoundationCollectionUri)$(System.TeamProject)/_build/results?buildId=$(Build.BuildId))
+
+                ### Var Files Used
+                ${{ parameters.varFiles }}
+
+                ### Plan Output
+                ``````
+                $planSummary
+                ``````
+                "@
+
+                $comment | Out-File -FilePath "$(Build.ArtifactStagingDirectory)/plan-summary.md"
+
+          - task: PublishPipelineArtifact@1
+            displayName: 'Publish Plan Summary'
+            condition: succeeded()
+            inputs:
+              targetPath: '$(Build.ArtifactStagingDirectory)/plan-summary.md'
+              artifact: 'plan-summary'
+              publishLocation: 'pipeline'
+
+  # ─── Stage 3: Cost Estimation ───
+  - stage: CostEstimation
+    displayName: 'Cost Estimation'
+    dependsOn: Plan
+    condition: succeeded()
+    jobs:
+      - job: Infracost
+        displayName: 'Estimate Infrastructure Cost'
+        steps:
+          - checkout: self
+
+          - task: TerraformInstaller@1
+            displayName: 'Install Terraform'
+            inputs:
+              terraformVersion: $(terraformVersion)
+
+          - task: PowerShell@2
+            displayName: 'Terraform Init (Offline for Infracost)'
+            inputs:
+              targetType: 'inline'
+              script: |
+                Set-Location "$(workingDirectory)"
+                terraform init -backend=false -input=false
+                if ($LASTEXITCODE -ne 0) {
+                  Write-Host "##vso[task.logissue type=error]Terraform init failed"
+                  exit 1
+                }
+
+          - task: PowerShell@2
+            displayName: 'Run Infracost'
+            inputs:
+              targetType: 'inline'
+              script: |
+                $apiKey = "$(INFRACOST_API_KEY)"
+                if ([string]::IsNullOrWhiteSpace($apiKey) -or $apiKey -eq "`$(INFRACOST_API_KEY)") {
+                  Write-Host "##vso[task.logissue type=warning]INFRACOST_API_KEY not set - skipping"
+                  exit 0
+                }
+                $env:INFRACOST_API_KEY = $apiKey
+                $infracostPath = Get-Command infracost -ErrorAction SilentlyContinue
+                if (-not $infracostPath) {
+                  Write-Host "##vso[task.logissue type=warning]Infracost not installed - skipping"
+                  exit 0
+                }
+                infracost breakdown --path "$(workingDirectory)" --format json --out-file "$(Build.ArtifactStagingDirectory)/infracost.json"
+                infracost output --path "$(Build.ArtifactStagingDirectory)/infracost.json" --format table
+
+          - task: PublishPipelineArtifact@1
+            displayName: 'Publish Cost Report'
+            condition: succeededOrFailed()
+            inputs:
+              targetPath: '$(Build.ArtifactStagingDirectory)'
+              artifact: 'infracost-report-dev'
+              publishLocation: 'pipeline'

@@ -114,6 +114,38 @@ module "cosmosdb_ecommerce" {
   })
 }
 
+module "postgresql_ecommerce" {
+  count  = var.enable_ecommerce_postgresql ? 1 : 0
+  source = "../../modules/postgresql"
+
+  resource_group_name    = azurerm_resource_group.main.name
+  server_name            = "${var.project_name}-ecommerce-pg-${var.environment}"
+  location               = var.location
+  postgresql_version     = var.postgresql_version
+  administrator_login    = var.postgresql_admin_login
+  administrator_password = var.postgresql_admin_password
+
+  sku_name                      = var.postgresql_sku_name
+  storage_mb                    = var.postgresql_storage_mb
+  backup_retention_days         = var.postgresql_backup_retention_days
+  geo_redundant_backup_enabled  = false
+  public_network_access_enabled = true
+
+  databases = {
+    ecommerce = {
+      collation = "en_US.utf8"
+      charset   = "UTF8"
+    }
+  }
+
+  log_analytics_workspace_id = data.azurerm_log_analytics_workspace.platform.id
+
+  tags = merge(module.global_standards.common_tags, {
+    Team        = "Ecommerce"
+    Application = "ecommerce"
+  })
+}
+
 # ---------------------------
 # Team B: CRM
 # ---------------------------
@@ -152,6 +184,38 @@ module "cosmosdb_crm" {
   public_network_access_enabled   = true
   backup_type                     = "Periodic"
   backup_storage_redundancy       = var.cosmosdb_backup_storage_redundancy
+
+  tags = merge(module.global_standards.common_tags, {
+    Team        = "CRM"
+    Application = "crm"
+  })
+}
+
+module "postgresql_crm" {
+  count  = var.enable_crm_postgresql ? 1 : 0
+  source = "../../modules/postgresql"
+
+  resource_group_name    = azurerm_resource_group.main.name
+  server_name            = "${var.project_name}-crm-pg-${var.environment}"
+  location               = var.location
+  postgresql_version     = var.postgresql_version
+  administrator_login    = var.postgresql_admin_login
+  administrator_password = var.postgresql_admin_password
+
+  sku_name                      = var.postgresql_sku_name
+  storage_mb                    = var.postgresql_storage_mb
+  backup_retention_days         = var.postgresql_backup_retention_days
+  geo_redundant_backup_enabled  = false
+  public_network_access_enabled = true
+
+  databases = {
+    crm = {
+      collation = "en_US.utf8"
+      charset   = "UTF8"
+    }
+  }
+
+  log_analytics_workspace_id = data.azurerm_log_analytics_workspace.platform.id
 
   tags = merge(module.global_standards.common_tags, {
     Team        = "CRM"

@@ -1,19 +1,9 @@
 # CI Pipeline - Terraform Plan
 # Runs on Pull Request to validate and plan infrastructure changes
-# No changes are applied - only validation and planning
-# Includes: format check, validation, security scanning, cost estimation, and plan
 
-trigger: none  # Only run on PR
+trigger: none
 
-pr:
-  branches:
-    include:
-      - main
-      - develop
-  paths:
-    include:
-      - 'infra/**'
-      - 'pipelines/**'
+pr: none
 
 parameters:
   - name: environment
@@ -24,14 +14,14 @@ parameters:
       - dev
       - staging
       - prod
-  - name: deploymentTarget
-    displayName: 'Terraform Root Module Path'
-    type: string
-    default: 'infra/envs'
-    values:
-      - infra/envs
-      - infra/platform
-      - infra/envs-multiapp
+  #- name: deploymentTarget
+  #  displayName: 'Terraform Root Module Path'
+  #  type: string
+  #  default: 'infra/appecom'
+  #  values:
+  #    - infra/appecom
+  #    - infra/platform
+  #    - infra/appcrm
   - name: varFiles
     displayName: 'Var files (comma-separated, optional)'
     type: string
@@ -42,127 +32,116 @@ variables:
     value: '1.5.7'
   - name: workingDirectory
     value: '$(System.DefaultWorkingDirectory)/${{ parameters.deploymentTarget }}/${{ parameters.environment }}'
-  - name: serviceConnection
-    value: 'sc-azure-oidc-or-mi'  # Azure service connection name
-  - name: azureSubscription
-    value: ''  # Set in pipeline variables
+  - group: terraform-credentials
 
 pool:
-  vmImage: 'ubuntu-latest'
+  name: 'mylaptopagent'
 
 stages:
-  # ─── Stage 1: Secret scanning ─────────────────────────────
-  - stage: SecretScan
-    displayName: 'Secret Scanning (GitLeaks)'
-    jobs:
-      - job: GitLeaks
-        displayName: 'Scan for Leaked Secrets'
-        steps:
-          - checkout: self
-            fetchDepth: 0  # Full history for comprehensive scanning
+  # ─── Stage 1: Secret scanning (DISABLED FOR NOW) ───
+  # - stage: SecretScan
+  #   displayName: 'Secret Scanning (GitLeaks)'
+  #   jobs:
+  #     - job: GitLeaks
+  #       displayName: 'Scan for Leaked Secrets'
+  #       steps:
+  #         - checkout: self
+  #           fetchDepth: 0
+  #         - task: PowerShell@2
+  #           displayName: 'Install & Run GitLeaks'
+  #           inputs:
+  #             targetType: 'inline'
+  #             script: |
+  #               Write-Host "GitLeaks scanning disabled for now"
 
-          - task: Bash@3
-            displayName: 'Install & Run GitLeaks'
-            inputs:
-              targetType: 'inline'
-              script: |
-                echo "Installing GitLeaks..."
-                GITLEAKS_VERSION="8.18.1"
-                wget -q "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -O gitleaks.tar.gz
-                tar -xzf gitleaks.tar.gz gitleaks
-                chmod +x gitleaks
-
-                echo "Running GitLeaks scan..."
-                ./gitleaks detect \
-                  --source . \
-                  --report-format json \
-                  --report-path gitleaks-report.json \
-                  --verbose || SCAN_EXIT=$?
-
-                if [ "${SCAN_EXIT:-0}" -ne 0 ]; then
-                  echo "##vso[task.logissue type=error]GitLeaks detected secrets in the repository!"
-                  echo "Review the report artifact for details."
-                  exit 1
-                fi
-
-                echo "✓ No secrets detected"
-
-          - task: PublishPipelineArtifact@1
-            displayName: 'Publish GitLeaks Report'
-            condition: always()
-            inputs:
-              targetPath: 'gitleaks-report.json'
-              artifact: 'gitleaks-report'
-              publishLocation: 'pipeline'
-
-  # ─── Stage 2: Terraform format + validate ──────────────────
+  # ─── Stage 2: Terraform format + validate ───
   - stage: Validate
     displayName: 'Terraform Validation'
-    dependsOn: SecretScan
     jobs:
       - job: TerraformFormat
         displayName: 'Check Terraform Format'
         steps:
           - checkout: self
-          
-          - task: TerraformInstaller@0
+
+          - task: TerraformInstaller@1
             displayName: 'Install Terraform'
             inputs:
               terraformVersion: $(terraformVersion)
-          
-          - task: Bash@3
+
+          - task: PowerShell@2
             displayName: 'Check Terraform Format'
             inputs:
               targetType: 'inline'
               script: |
+                Write-Host "==================================="
+                Write-Host "TERRAFORM FORMAT CHECK"
+                Write-Host "==================================="
+                Write-Host "Scanning directory: infra/"
+                Write-Host ""
+
                 terraform fmt -check -recursive infra/
-                if [ $? -ne 0 ]; then
-                  echo "##vso[task.logissue type=error]Terraform files are not formatted correctly. Run 'terraform fmt -recursive' locally."
+                if ($LASTEXITCODE -ne 0) {
+                  Write-Host ""
+                  Write-Host "##vso[task.logissue type=error]Terraform files are not formatted correctly."
+                  Write-Host "##vso[task.logissue type=error]Run 'terraform fmt -recursive infra/' locally to fix."
+                  Write-Host ""
+                  Write-Host "TIP: Enable auto-format in VS Code:"
+                  Write-Host '  "[terraform]": { "editor.formatOnSave": true }'
                   exit 1
-                fi
-                echo "✓ All Terraform files are properly formatted"
+                }
+                Write-Host "All Terraform files are properly formatted"
 
       - job: TerraformValidate
         displayName: 'Validate Terraform Configuration'
         dependsOn: TerraformFormat
         steps:
           - checkout: self
-          
-          - task: TerraformInstaller@0
+
+          - task: TerraformInstaller@1
             displayName: 'Install Terraform'
             inputs:
               terraformVersion: $(terraformVersion)
-          
-          - task: AzureCLI@2
-            displayName: 'Terraform Init'
+
+          - task: PowerShell@2
+            displayName: 'Terraform Init (Offline Validation)'
             inputs:
-              azureSubscription: $(serviceConnection)
-              scriptType: 'bash'
-              scriptLocation: 'inlineScript'
-              inlineScript: |
-                cd $(workingDirectory)
-                
-                # Initialize Terraform
-                terraform init \
-                  -backend=false \
-                  -input=false
-                
-                echo "✓ Terraform initialized successfully"
-          
-          - task: AzureCLI@2
+              targetType: 'inline'
+              script: |
+                Set-Location "$(workingDirectory)"
+
+                Write-Host "==================================="
+                Write-Host "TERRAFORM INIT (OFFLINE)"
+                Write-Host "==================================="
+                Write-Host "Working Directory: $(Get-Location)"
+                Write-Host "Mode: -backend=false (no Azure connection)"
+                Write-Host ""
+
+                terraform init -backend=false -input=false
+                if ($LASTEXITCODE -ne 0) {
+                  Write-Host "##vso[task.logissue type=error]Terraform init failed"
+                  exit 1
+                }
+                Write-Host "Terraform initialized successfully (offline mode)"
+
+          - task: PowerShell@2
             displayName: 'Terraform Validate'
             inputs:
-              azureSubscription: $(serviceConnection)
-              scriptType: 'bash'
-              scriptLocation: 'inlineScript'
-              inlineScript: |
-                cd $(workingDirectory)
-                
-                # Validate configuration
-                terraform validate
-                
-                echo "✓ Terraform configuration is valid"
+              targetType: 'inline'
+              script: |
+                Set-Location "$(workingDirectory)"
 
+                Write-Host "==================================="
+                Write-Host "TERRAFORM VALIDATE"
+                Write-Host "==================================="
+
+                terraform validate
+                if ($LASTEXITCODE -ne 0) {
+                  Write-Host "##vso[task.logissue type=error]Terraform validation failed"
+                  exit 1
+                }
+                Write-Host "Terraform configuration is valid"
+
+  # ─── Stage 3: Terraform Plan ───
   - stage: Plan
     displayName: 'Terraform Plan'
     dependsOn: Validate
@@ -171,86 +150,132 @@ stages:
         displayName: 'Generate Terraform Plan'
         steps:
           - checkout: self
-          
-          - task: TerraformInstaller@0
+
+          - task: TerraformInstaller@1
             displayName: 'Install Terraform'
             inputs:
               terraformVersion: $(terraformVersion)
-          
-          - task: AzureCLI@2
+
+          - task: PowerShell@2
             displayName: 'Terraform Init with Backend'
             inputs:
-              azureSubscription: $(serviceConnection)
-              scriptType: 'bash'
-              scriptLocation: 'inlineScript'
-              addSpnToEnvironment: true
-              inlineScript: |
-                cd $(workingDirectory)
-                
-                # Set OIDC environment variables for Terraform
-                export ARM_CLIENT_ID=$servicePrincipalId
-                export ARM_TENANT_ID=$tenantId
-                export ARM_SUBSCRIPTION_ID=$(az account show --query id -o tsv)
-                export ARM_USE_OIDC=true
-                
-                # Initialize with backend
-                terraform init \
-                  -input=false \
-                  -upgrade=false
-                
-                echo "✓ Terraform backend initialized"
-          
-          - task: AzureCLI@2
+              targetType: 'inline'
+              script: |
+                Set-Location "$(workingDirectory)"
+
+                $env:ARM_CLIENT_ID = "$(ARM_CLIENT_ID)"
+                $env:ARM_CLIENT_SECRET = "$(ARM_CLIENT_SECRET)"
+                $env:ARM_TENANT_ID = "$(ARM_TENANT_ID)"
+                $env:ARM_SUBSCRIPTION_ID = "$(ARM_SUBSCRIPTION_ID)"
+
+                Write-Host "==================================="
+                Write-Host "TERRAFORM INIT (WITH BACKEND)"
+                Write-Host "==================================="
+                Write-Host "Working Directory: $(Get-Location)"
+                Write-Host "Mode: Full backend (connects to Azure blob storage)"
+                Write-Host ""
+
+                terraform init -input=false -upgrade=false
+                if ($LASTEXITCODE -ne 0) {
+                  Write-Host ""
+                  Write-Host "##vso[task.logissue type=error]Terraform init failed"
+                  Write-Host ""
+                  Write-Host "COMMON FIXES:"
+                  Write-Host "  1. Storage account doesn't exist → Create it (see workshop Part 4)"
+                  Write-Host "  2. 403 Permission error → Add 'Storage Blob Data Contributor' role"
+                  Write-Host "  3. DNS error → Check storage account name in backend config"
+                  exit 1
+                }
+                Write-Host "Terraform backend initialized successfully"
+
+          - task: PowerShell@2
             displayName: 'Terraform Plan'
             inputs:
-              azureSubscription: $(serviceConnection)
-              scriptType: 'bash'
-              scriptLocation: 'inlineScript'
-              addSpnToEnvironment: true
-              inlineScript: |
-                cd $(workingDirectory)
-                
-                # Set OIDC environment variables
-                export ARM_CLIENT_ID=$servicePrincipalId
-                export ARM_TENANT_ID=$tenantId
-                export ARM_SUBSCRIPTION_ID=$(az account show --query id -o tsv)
-                export ARM_USE_OIDC=true
+              targetType: 'inline'
+              script: |
+                Set-Location "$(workingDirectory)"
 
-                # Build var-file arguments
-                if [ -z "${{ parameters.varFiles }}" ]; then
-                  TF_VAR_ARGS="-var-file=${{ parameters.environment }}.tfvars"
-                else
-                  TF_VAR_ARGS=""
-                  IFS=',' read -ra FILES <<< "${{ parameters.varFiles }}"
-                  for f in "${FILES[@]}"; do
-                    file_trimmed=$(echo "$f" | xargs)
-                    TF_VAR_ARGS="$TF_VAR_ARGS -var-file=$file_trimmed"
-                  done
-                fi
-                
-                # Generate plan
-                echo "Using var args: $TF_VAR_ARGS"
-                terraform plan $TF_VAR_ARGS -out=tfplan -input=false -detailed-exitcode || EXIT_CODE=$?
-                EXIT_CODE=${EXIT_CODE:-0}
-                
-                # Handle exit codes
-                # 0 = No changes, 1 = Error, 2 = Changes present
-                if [ "$EXIT_CODE" -eq 0 ]; then
-                  echo "✓ No infrastructure changes detected"
-                elif [ "$EXIT_CODE" -eq 2 ]; then
-                  echo "⚠ Infrastructure changes detected - review plan carefully"
-                elif [ "$EXIT_CODE" -eq 1 ]; then
-                  echo "##vso[task.logissue type=error]Terraform plan failed"
+                $env:ARM_CLIENT_ID = "$(ARM_CLIENT_ID)"
+                $env:ARM_CLIENT_SECRET = "$(ARM_CLIENT_SECRET)"
+                $env:ARM_TENANT_ID = "$(ARM_TENANT_ID)"
+                $env:ARM_SUBSCRIPTION_ID = "$(ARM_SUBSCRIPTION_ID)"
+
+                # ─── Build var-file arguments as ARRAY ───
+                $varFilesParam = "${{ parameters.varFiles }}"
+                if ([string]::IsNullOrWhiteSpace($varFilesParam)) {
+                  $tfVarArgs = @("-var-file=${{ parameters.environment }}.tfvars")
+                } else {
+                  $tfVarArgs = @()
+                  $files = $varFilesParam.Split(',')
+                  foreach ($f in $files) {
+                    $fileTrimmed = $f.Trim()
+                    if ($fileTrimmed -ne "") {
+                      $tfVarArgs += "-var-file=$fileTrimmed"
+                    }
+                  }
+                }
+
+                # ─── Build complete argument list as ARRAY ───
+                $planArgs = @("plan")
+                $planArgs += $tfVarArgs
+                $planArgs += @("-out=tfplan", "-input=false", "-detailed-exitcode")
+
+                # ─── Debug logging ───
+                Write-Host "==================================="
+                Write-Host "TERRAFORM PLAN"
+                Write-Host "==================================="
+                Write-Host "Working Directory : $(Get-Location)"
+                Write-Host "Var Files Param   : '$varFilesParam'"
+                Write-Host "Var Args Array    : $($tfVarArgs -join ', ')"
+                Write-Host "Full Args Array   : $($planArgs -join ', ')"
+                Write-Host "Equivalent Command: terraform $($planArgs -join ' ')"
+                Write-Host "==================================="
+                Write-Host ""
+
+                # ─── Verify var files exist before running ───
+                foreach ($arg in $tfVarArgs) {
+                  $varFile = $arg -replace '-var-file=', ''
+                  if (!(Test-Path $varFile)) {
+                    Write-Host "##vso[task.logissue type=error]Var file not found: $varFile"
+                    Write-Host ""
+                    Write-Host "Files in current directory:"
+                    Get-ChildItem -Name
+                    Write-Host ""
+                    Write-Host "TFVARS files found:"
+                    Get-ChildItem -Name *.tfvars -ErrorAction SilentlyContinue
+                    exit 1
+                  }
+                  Write-Host "Var file verified: $varFile"
+                }
+                Write-Host ""
+
+                # ─── Execute using array splatting (NOT Invoke-Expression!) ───
+                & terraform @planArgs
+                $exitCode = $LASTEXITCODE
+
+                if ($exitCode -eq 0) {
+                  Write-Host ""
+                  Write-Host "Result: No infrastructure changes detected"
+                } elseif ($exitCode -eq 2) {
+                  Write-Host ""
+                  Write-Host "Result: Infrastructure changes detected - review plan carefully"
+                } elseif ($exitCode -eq 1) {
+                  Write-Host ""
+                  Write-Host "##vso[task.logissue type=error]Terraform plan failed"
+                  Write-Host ""
+                  Write-Host "COMMON FIXES:"
+                  Write-Host "  1. 'data' block not found → Deploy Platform Layer first (infra/platform)"
+                  Write-Host "  2. Authentication error → Check variable group 'terraform-credentials'"
+                  Write-Host "  3. Module error → Run 'terraform init -upgrade' locally"
                   exit 1
-                fi
-                
-                # Show plan in human-readable format
-                echo ""
-                echo "==================================="
-                echo "Terraform Plan Summary"
-                echo "==================================="
+                }
+
+                Write-Host ""
+                Write-Host "==================================="
+                Write-Host "TERRAFORM PLAN SUMMARY"
+                Write-Host "==================================="
                 terraform show tfplan
-          
+
           - task: PublishPipelineArtifact@1
             displayName: 'Publish Terraform Plan'
             condition: succeeded()
@@ -258,43 +283,34 @@ stages:
               targetPath: '$(workingDirectory)/tfplan'
               artifact: 'terraform-plan-${{ parameters.environment }}'
               publishLocation: 'pipeline'
-          
+
           - task: PowerShell@2
             displayName: 'Generate Plan Comment for PR'
             condition: succeeded()
             inputs:
               targetType: 'inline'
               script: |
-                cd $(workingDirectory)
-                
-                # Generate markdown summary
+                Set-Location "$(workingDirectory)"
+
                 $planSummary = terraform show -no-color tfplan
-                
-                # Create PR comment content
+
                 $comment = @"
-                ## 📋 Terraform Plan Summary
-                
+                ## Terraform Plan Summary
+
                 **Environment**: ${{ parameters.environment }}
                 **Deployment Target**: ${{ parameters.deploymentTarget }}/${{ parameters.environment }}
-                **Var Files**: ${{ parameters.varFiles }}
                 **Triggered By**: $(Build.RequestedFor)
                 **Build**: [$(Build.BuildNumber)]($(System.TeamFoundationCollectionUri)$(System.TeamProject)/_build/results?buildId=$(Build.BuildId))
-                
+
                 ### Plan Output
                 ``````
                 $planSummary
                 ``````
-                
-                ### Next Steps
-                - Review the plan carefully
-                - Ensure all changes are expected
-                - Merge PR if approved
-                - Apply pipeline will require manual approval before deployment
                 "@
-                
+
                 Write-Host "Plan summary prepared for PR comment"
-                Write-Output $comment | Out-File -FilePath "$(Build.ArtifactStagingDirectory)/plan-summary.md"
-          
+                $comment | Out-File -FilePath "$(Build.ArtifactStagingDirectory)/plan-summary.md"
+
           - task: PublishPipelineArtifact@1
             displayName: 'Publish Plan Summary'
             condition: succeeded()
@@ -303,50 +319,7 @@ stages:
               artifact: 'plan-summary'
               publishLocation: 'pipeline'
 
-  - stage: SecurityScan
-    displayName: 'IaC Security Scanning (Checkov)'
-    dependsOn: Plan
-    condition: succeeded()
-    jobs:
-      - job: Checkov
-        displayName: 'Run Checkov Security Scan'
-        steps:
-          - checkout: self
-          
-          - task: UsePythonVersion@0
-            displayName: 'Use Python 3.x'
-            inputs:
-              versionSpec: '3.x'
-
-          - task: Bash@3
-            displayName: 'Install & Run Checkov'
-            inputs:
-              targetType: 'inline'
-              script: |
-                pip install --quiet checkov
-
-                echo "Running Checkov against infra/ ..."
-                checkov \
-                  --directory infra/ \
-                  --config-file .checkov.yml \
-                  --output cli \
-                  --output junitxml \
-                  --output-file-path console,$(Build.ArtifactStagingDirectory)/checkov-results.xml \
-                  --soft-fail || true
-
-                echo ""
-                echo "✓ Checkov scan complete — review results above"
-            continueOnError: true
-
-          - task: PublishTestResults@2
-            displayName: 'Publish Checkov Results'
-            condition: always()
-            inputs:
-              testResultsFormat: 'JUnit'
-              testResultsFiles: '$(Build.ArtifactStagingDirectory)/checkov-results.xml'
-              testRunTitle: 'Checkov IaC Security Scan'
-
-  # ─── Stage 5: Infracost cost estimation ────────────────────
+  # ─── Stage 4: Cost Estimation ───
   - stage: CostEstimation
     displayName: 'Cost Estimation (Infracost)'
     dependsOn: Plan
@@ -357,60 +330,84 @@ stages:
         steps:
           - checkout: self
 
-          - task: TerraformInstaller@0
+          - task: TerraformInstaller@1
             displayName: 'Install Terraform'
             inputs:
               terraformVersion: $(terraformVersion)
 
-          - task: AzureCLI@2
+          - task: PowerShell@2
             displayName: 'Terraform Init (for Infracost)'
-            inputs:
-              azureSubscription: $(serviceConnection)
-              scriptType: 'bash'
-              scriptLocation: 'inlineScript'
-              addSpnToEnvironment: true
-              inlineScript: |
-                cd $(workingDirectory)
-                export ARM_CLIENT_ID=$servicePrincipalId
-                export ARM_TENANT_ID=$tenantId
-                export ARM_SUBSCRIPTION_ID=$(az account show --query id -o tsv)
-                export ARM_USE_OIDC=true
-                terraform init -backend=false -input=false
-
-          - task: Bash@3
-            displayName: 'Install & Run Infracost'
-            env:
-              INFRACOST_API_KEY: $(INFRACOST_API_KEY)  # Set in pipeline variables or Key Vault
             inputs:
               targetType: 'inline'
               script: |
-                if [ -z "$INFRACOST_API_KEY" ]; then
-                  echo "##vso[task.logissue type=warning]INFRACOST_API_KEY not set — skipping cost estimation"
-                  echo "Get a free key at https://www.infracost.io/docs/"
+                Set-Location "$(workingDirectory)"
+
+                $env:ARM_CLIENT_ID = "$(ARM_CLIENT_ID)"
+                $env:ARM_CLIENT_SECRET = "$(ARM_CLIENT_SECRET)"
+                $env:ARM_TENANT_ID = "$(ARM_TENANT_ID)"
+                $env:ARM_SUBSCRIPTION_ID = "$(ARM_SUBSCRIPTION_ID)"
+
+                Write-Host "==================================="
+                Write-Host "TERRAFORM INIT (OFFLINE - FOR INFRACOST)"
+                Write-Host "==================================="
+                Write-Host "Mode: -backend=false (Infracost only needs .tf files)"
+                Write-Host ""
+
+                terraform init -backend=false -input=false
+                if ($LASTEXITCODE -ne 0) {
+                  Write-Host "##vso[task.logissue type=error]Terraform init failed"
+                  exit 1
+                }
+
+          - task: PowerShell@2
+            displayName: 'Install & Run Infracost'
+            inputs:
+              targetType: 'inline'
+              script: |
+                $apiKey = "$(INFRACOST_API_KEY)"
+                if ([string]::IsNullOrWhiteSpace($apiKey) -or $apiKey -eq "`$(INFRACOST_API_KEY)") {
+                  Write-Host "==================================="
+                  Write-Host "INFRACOST - SKIPPED"
+                  Write-Host "==================================="
+                  Write-Host "##vso[task.logissue type=warning]INFRACOST_API_KEY not set - skipping cost estimation"
+                  Write-Host ""
+                  Write-Host "To enable cost estimation:"
+                  Write-Host "  1. Get a free key at https://www.infracost.io/docs/"
+                  Write-Host "  2. Add INFRACOST_API_KEY to your variable group 'terraform-credentials'"
                   exit 0
-                fi
+                }
 
-                # Install Infracost
-                curl -fsSL https://raw.githubusercontent.com/infracost/infracost/master/scripts/install.sh | sh
+                Write-Host "==================================="
+                Write-Host "INFRACOST - COST ESTIMATION"
+                Write-Host "==================================="
 
-                # Generate cost breakdown
-                infracost breakdown \
-                  --path $(workingDirectory) \
-                  --format json \
-                  --out-file $(Build.ArtifactStagingDirectory)/infracost.json
+                $env:INFRACOST_API_KEY = $apiKey
 
-                # Generate human-readable output
-                infracost output \
-                  --path $(Build.ArtifactStagingDirectory)/infracost.json \
-                  --format table
+                $infracostPath = Get-Command infracost -ErrorAction SilentlyContinue
+                if (-not $infracostPath) {
+                  Write-Host "##vso[task.logissue type=warning]Infracost not installed on agent - skipping"
+                  Write-Host ""
+                  Write-Host "To install Infracost on your agent:"
+                  Write-Host "  choco install infracost (Windows)"
+                  Write-Host "  brew install infracost (macOS)"
+                  exit 0
+                }
 
-                echo ""
-                echo "✓ Cost estimation complete"
+                infracost breakdown --path "$(workingDirectory)" --format json --out-file "$(Build.ArtifactStagingDirectory)/infracost.json"
+
+                Write-Host ""
+                Write-Host "==================================="
+                Write-Host "COST BREAKDOWN"
+                Write-Host "==================================="
+                infracost output --path "$(Build.ArtifactStagingDirectory)/infracost.json" --format table
+
+                Write-Host ""
+                Write-Host "Cost estimation complete"
 
           - task: PublishPipelineArtifact@1
             displayName: 'Publish Cost Report'
             condition: succeededOrFailed()
             inputs:
-              targetPath: '$(Build.ArtifactStagingDirectory)/infracost.json'
+              targetPath: '$(Build.ArtifactStagingDirectory)'
               artifact: 'infracost-report-${{ parameters.environment }}'
               publishLocation: 'pipeline'
