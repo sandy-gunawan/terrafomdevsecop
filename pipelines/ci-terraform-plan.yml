@@ -218,7 +218,13 @@ stages:
                 # ─── Build complete argument list as ARRAY ───
                 $planArgs = @("plan")
                 $planArgs += $tfVarArgs
-                $planArgs += @("-out=tfplan", "-input=false", "-detailed-exitcode")
+                $planArgs += @(
+                  "-var", "subscription_id=$(ARM_SUBSCRIPTION_ID)",
+                  "-var", "tenant_id=$(ARM_TENANT_ID)",
+                  "-out=tfplan",
+                  "-input=false",
+                  "-detailed-exitcode"
+                )
 
                 # ─── Debug logging ───
                 Write-Host "==================================="

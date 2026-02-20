@@ -13,9 +13,9 @@
 terraform {
   backend "azurerm" {
     resource_group_name  = "contoso-tfstate-rg"
-    storage_account_name = "stcontosotfstate001"
+    storage_account_name = "demobsistate"
     container_name       = "tfstate"
     key                  = "platform-dev.tfstate" # ← Platform layer's own state!
-    use_azuread_auth     = true
+    #use_azuread_auth     = true
   }
 }
