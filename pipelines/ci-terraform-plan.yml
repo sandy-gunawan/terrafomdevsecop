@@ -29,7 +29,7 @@ parameters:
 
 variables:
   - name: terraformVersion
-    value: '1.5.7'
+    value: '1.14.5'
   - name: workingDirectory
     value: '$(System.DefaultWorkingDirectory)/${{ parameters.deploymentTarget }}/${{ parameters.environment }}'
   - group: terraform-credentials
@@ -62,7 +62,7 @@ stages:
         displayName: 'Check Terraform Format'
         steps:
           - checkout: self
-
+            clean: true
           - task: TerraformInstaller@1
             displayName: 'Install Terraform'
             inputs:
