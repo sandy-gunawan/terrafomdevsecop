@@ -14,14 +14,14 @@ parameters:
       - dev
       - staging
       - prod
-  #- name: deploymentTarget
-  #  displayName: 'Terraform Root Module Path'
-  #  type: string
-  #  default: 'infra/appecom'
-  #  values:
-  #    - infra/appecom
-  #    - infra/platform
-  #    - infra/appcrm
+  - name: deploymentTarget
+    displayName: 'Terraform Root Module Path'
+    type: string
+    default: 'infra/platform'
+    values:
+      - infra/appecom
+      - infra/platform
+      - infra/appcrm
   - name: varFiles
     displayName: 'Var files (comma-separated, optional)'
     type: string
