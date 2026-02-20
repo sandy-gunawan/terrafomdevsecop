@@ -1,6 +1,6 @@
 # CI Pipeline - Terraform Plan
 # Runs on Pull Request to validate and plan infrastructure changes
-
+# Change to trigger
 trigger: none
 
 pr: none
