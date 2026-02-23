@@ -1,5 +1,5 @@
-# CI Pipeline - Multi-App Layer
-# Triggers when app team files change (ecommerce, crm, etc.)
+# CI Pipeline - Ecommerce App Layer
+# Triggers when ecom app files change
 # Requires: Platform Layer must be deployed first!
 
 trigger: none
@@ -11,14 +11,12 @@ parameters:
     displayName: 'Var files (comma-separated)'
     type: string
     default: ''
-    #default: 'base.dev.tfvars'
 
 variables:
   - name: terraformVersion
     value: '1.14.5'
   - name: workingDirectory
     value: '$(System.DefaultWorkingDirectory)/infra/appecom/dev'
-    #value: '$(System.DefaultWorkingDirectory)/${{ parameters.deploymentTarget }}/${{ parameters.environment }}'
   - group: terraform-credentials
 
 pool:
@@ -27,7 +25,7 @@ pool:
 stages:
   # ─── Stage 1: Validate ───
   - stage: Validate
-    displayName: 'Terraform Validation (Multi-App)'
+    displayName: 'Terraform Validation (Ecom App)'
     jobs:
       - job: TerraformFormat
         displayName: 'Check Terraform Format'
@@ -45,7 +43,7 @@ stages:
               targetType: 'inline'
               script: |
                 Write-Host "==================================="
-                Write-Host "FORMAT CHECK - Multi-App Layer"
+                Write-Host "FORMAT CHECK - Ecom App Layer"
                 Write-Host "==================================="
 
                 terraform fmt -check -recursive infra/appecom/
@@ -54,7 +52,7 @@ stages:
                   Write-Host "Run 'terraform fmt -recursive infra/appecom/' locally to fix."
                   exit 1
                 }
-                Write-Host "All Multi-App Terraform files are properly formatted"
+                Write-Host "All Ecom App Terraform files are properly formatted"
 
       - job: TerraformValidate
         displayName: 'Validate Terraform Configuration'
@@ -104,7 +102,7 @@ stages:
 
   # ─── Stage 2: Plan ───
   - stage: Plan
-    displayName: 'Terraform Plan (Multi-App)'
+    displayName: 'Terraform Plan (Ecom App)'
     dependsOn: Validate
     jobs:
       - job: TerraformPlan
@@ -130,7 +128,7 @@ stages:
                 $env:ARM_SUBSCRIPTION_ID = "$(ARM_SUBSCRIPTION_ID)"
 
                 Write-Host "==================================="
-                Write-Host "TERRAFORM INIT - Multi-App Layer"
+                Write-Host "TERRAFORM INIT - Ecom App Layer"
                 Write-Host "==================================="
                 Write-Host "Working Directory: $(Get-Location)"
                 Write-Host ""
@@ -143,6 +141,7 @@ stages:
                   Write-Host "  1. Storage account doesn't exist → Create it first"
                   Write-Host "  2. 403 error → Add 'Storage Blob Data Contributor' role"
                   Write-Host "  3. DNS error → Check storage account name in backend.tf"
+                  Write-Host "  4. Platform not deployed → Deploy infra/platform first!"
                   exit 1
                 }
                 Write-Host "Terraform backend initialized"
@@ -173,7 +172,12 @@ stages:
                 Write-Host "==================================="
                 $appFiles = Get-ChildItem -Name *.dev.tfvars | Where-Object { $_ -ne "base.dev.tfvars" }
                 if ($appFiles.Count -eq 0) {
-                  Write-Host "  No app team var files found (only base)"
+                  # Check if dev.tfvars exists instead
+                  if (Test-Path "dev.tfvars") {
+                    Write-Host "  Found: dev.tfvars (single var file mode)"
+                  } else {
+                    Write-Host "  No var files found!"
+                  }
                 } else {
                   foreach ($f in $appFiles) {
                     $teamName = $f -replace '\.dev\.tfvars$', ''
@@ -198,11 +202,23 @@ stages:
                 $tfVarArgs = @()
 
                 if ([string]::IsNullOrWhiteSpace($varFilesParam)) {
-                  # Default: use base + all app team files
-                  $tfVarArgs += "-var-file=base.dev.tfvars"
-                  $appFiles = Get-ChildItem -Name *.dev.tfvars | Where-Object { $_ -ne "base.dev.tfvars" } | Sort-Object
-                  foreach ($f in $appFiles) {
-                    $tfVarArgs += "-var-file=$f"
+                  # Auto-detect: check if base.dev.tfvars exists (multi-app mode)
+                  # or dev.tfvars exists (single app mode like platform)
+                  if (Test-Path "base.dev.tfvars") {
+                    $tfVarArgs += "-var-file=base.dev.tfvars"
+                    $appFiles = Get-ChildItem -Name *.dev.tfvars | Where-Object { $_ -ne "base.dev.tfvars" } | Sort-Object
+                    foreach ($f in $appFiles) {
+                      $tfVarArgs += "-var-file=$f"
+                    }
+                  } elseif (Test-Path "dev.tfvars") {
+                    $tfVarArgs += "-var-file=dev.tfvars"
+                  } else {
+                    Write-Host "##vso[task.logissue type=error]No .tfvars file found!"
+                    Write-Host "Expected either 'base.dev.tfvars' or 'dev.tfvars' in $(Get-Location)"
+                    Write-Host ""
+                    Write-Host "Available files:"
+                    Get-ChildItem -Name *.tfvars
+                    exit 1
                   }
                 } else {
                   $files = $varFilesParam.Split(',')
@@ -214,14 +230,22 @@ stages:
                   }
                 }
 
-                # ─── Build complete argument list ───
+                # ═══════════════════════════════════════════════
+                # ██ FIX: Added -var subscription_id & tenant_id
+                # ═══════════════════════════════════════════════
                 $planArgs = @("plan")
                 $planArgs += $tfVarArgs
-                $planArgs += @("-out=tfplan", "-input=false", "-detailed-exitcode")
+                $planArgs += @(
+                  "-var", "subscription_id=$(ARM_SUBSCRIPTION_ID)",
+                  "-var", "tenant_id=$(ARM_TENANT_ID)",
+                  "-out=tfplan",
+                  "-input=false",
+                  "-detailed-exitcode"
+                )
 
                 # ─── Debug logging ───
                 Write-Host "==================================="
-                Write-Host "TERRAFORM PLAN - Multi-App Layer"
+                Write-Host "TERRAFORM PLAN - Ecom App Layer"
                 Write-Host "==================================="
                 Write-Host "Working Directory : $(Get-Location)"
                 Write-Host "Var Files Param   : '$varFilesParam'"
@@ -269,6 +293,7 @@ stages:
                   Write-Host "     Run CD pipeline: deploymentTarget = infra/platform"
                   Write-Host "  2. Authentication error → Check variable group 'terraform-credentials'"
                   Write-Host "  3. Module error → Run 'terraform init -upgrade' locally"
+                  Write-Host "  4. Missing variables → Check dev.tfvars has all required values"
                   exit 1
                 }
 
@@ -283,7 +308,7 @@ stages:
             condition: succeeded()
             inputs:
               targetPath: '$(workingDirectory)/tfplan'
-              artifact: 'terraform-plan-multiapp-dev'
+              artifact: 'terraform-plan-ecom-dev'
               publishLocation: 'pipeline'
 
           - task: PowerShell@2
@@ -297,7 +322,7 @@ stages:
                 $planSummary = terraform show -no-color tfplan
 
                 $comment = @"
-                ## Terraform Plan Summary (Multi-App Layer)
+                ## Terraform Plan Summary (Ecom App Layer)
 
                 **Environment**: dev
                 **Triggered By**: $(Build.RequestedFor)
