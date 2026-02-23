@@ -25,8 +25,8 @@ postgresql_storage_mb            = 32768
 postgresql_backup_retention_days = 7
 
 # Base defaults: all app toggles OFF
-enable_ecommerce_aks        = true
-enable_ecommerce_cosmosdb   = true
+enable_ecommerce_aks        = false
+enable_ecommerce_cosmosdb   = false
 enable_ecommerce_postgresql = false
 
 # separate folder/project
