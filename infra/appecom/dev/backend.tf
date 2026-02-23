@@ -1,9 +1,9 @@
 terraform {
   backend "azurerm" {
     resource_group_name  = "contoso-tfstate-rg"
-    storage_account_name = "stcontosotfstate001"
+    storage_account_name = "demobsistate"
     container_name       = "tfstate"
-    key                  = "dev.multiapp.terraform.tfstate"
-    use_azuread_auth     = true
+    key                  = "dev.ecom.terraform.tfstate"
+    #use_azuread_auth     = true
   }
 }

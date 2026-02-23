@@ -34,8 +34,11 @@ provider "azuread" {
 
 # This is a separate experimental Pattern 1 root module for multi-team onboarding.
 # Existing infra/envs/dev remains unchanged.
+# devops for devops demo
+# changes on network and analytic -devops
+
 resource "azurerm_resource_group" "main" {
-  name     = "contoso-apps-multi-rg-${var.environment}"
+  name     = "devops-apps-multi-rg-${var.environment}"
   location = var.location
   tags     = module.global_standards.common_tags
 }
@@ -52,21 +55,49 @@ module "global_standards" {
   repository_url    = var.repository_url
 }
 
-# Read shared platform resources created in infra/platform/dev
-data "azurerm_virtual_network" "platform" {
-  name                = "vnet-${var.project_name}-${var.environment}-001"
-  resource_group_name = "contoso-platform-rg-${var.environment}"
+# ============================================================
+# Platform Data Sources
+# ============================================================
+
+# [FIXED] Renamed from "platform" to "ecommerce" for clarity.
+# This data source reads the Ecommerce VNet created by the platform layer.
+data "azurerm_virtual_network" "ecommerce" {
+  name                = "vnet-${var.project_name}-${var.environment}-ecommerce-001"
+  resource_group_name = "devops-platform-rg-${var.environment}"
 }
 
+# [ADDED] New data source for the CRM VNet.
+# The crm-app-subnet lives in the CRM VNet, NOT the Ecommerce VNet.
+# This was the root cause of the original "Subnet was not found" error.
+data "azurerm_virtual_network" "crm" {
+  name                = "vnet-${var.project_name}-${var.environment}-crm-001"
+  resource_group_name = "devops-platform-rg-${var.environment}"
+}
+
+# [FIXED] Changed reference from data.azurerm_virtual_network.platform
+# to data.azurerm_virtual_network.ecommerce (same VNet, just renamed for clarity)
 data "azurerm_subnet" "aks" {
-  name                 = "aks-subnet"
-  virtual_network_name = data.azurerm_virtual_network.platform.name
-  resource_group_name  = data.azurerm_virtual_network.platform.resource_group_name
+  name                 = "ecom-aks-subnet"
+  virtual_network_name = data.azurerm_virtual_network.ecommerce.name                # [FIXED] was: data.azurerm_virtual_network.platform.name
+  resource_group_name  = data.azurerm_virtual_network.ecommerce.resource_group_name # [FIXED] was: data.azurerm_virtual_network.platform.resource_group_name
 }
 
+# [FIXED] Changed reference from data.azurerm_virtual_network.platform (ecommerce VNet)
+# to data.azurerm_virtual_network.crm (CRM VNet).
+# This was the MAIN BUG — crm-app-subnet does NOT exist in the ecommerce VNet,
+# it exists in the CRM VNet (vnet-contoso-bsi-dev-crm-001).
+data "azurerm_subnet" "crm" {
+  name                 = "crm-app-subnet"
+  virtual_network_name = data.azurerm_virtual_network.crm.name                # [FIXED] was: data.azurerm_virtual_network.platform.name
+  resource_group_name  = data.azurerm_virtual_network.crm.resource_group_name # [FIXED] was: data.azurerm_virtual_network.platform.resource_group_name
+}
+
+# [RESTORED] This data source was accidentally deleted during the previous fix.
+# It is required by aks_ecommerce, postgresql_ecommerce, aks_crm, and postgresql_crm modules.
+# The resource "contoso-bsi-logs-dev" exists in Azure under devops-platform-rg-dev.
 data "azurerm_log_analytics_workspace" "platform" {
   name                = "${var.project_name}-logs-${var.environment}"
-  resource_group_name = "contoso-platform-rg-${var.environment}"
+  resource_group_name = "devops-platform-rg-${var.environment}"
 }
 
 # ---------------------------
@@ -157,7 +188,7 @@ module "aks_crm" {
   cluster_name        = "${var.project_name}-crm-aks-${var.environment}"
   location            = var.location
   dns_prefix          = "${var.project_name}-crm-${var.environment}"
-  vnet_subnet_id      = data.azurerm_subnet.aks.id
+  vnet_subnet_id      = data.azurerm_subnet.crm.id
 
   node_count          = var.aks_node_count
   vm_size             = var.aks_node_size
