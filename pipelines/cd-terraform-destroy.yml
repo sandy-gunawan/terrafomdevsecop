@@ -1,0 +1,527 @@
+# CD Pipeline - Terraform Destroy
+# Destroys infrastructure from Azure
+# MANUAL TRIGGER ONLY — USE WITH EXTREME CAUTION
+#
+# Usage:
+#   Step 1: Destroy Apps FIRST   → deploymentTarget = infra/envs-multiapp
+#   Step 2: Destroy Platform LAST → deploymentTarget = infra/platform
+#
+# ⚠️  WARNING: This will PERMANENTLY DELETE resources from Azure!
+# ⚠️  DESTROY ORDER MATTERS — Always destroy apps before platform!
+
+trigger: none
+pr: none
+
+parameters:
+  - name: deploymentTarget
+    displayName: 'What to destroy?'
+    type: string
+    default: 'infra/platform'
+    values:
+      - infra/platform
+      - infra/envs-multiapp
+  - name: varFiles
+    displayName: 'Var files (comma-separated). Leave empty for auto-detect.'
+    type: string
+    default: ''
+  - name: confirmDestroy
+    displayName: '⚠️ Type DESTROY to confirm (safety check)'
+    type: string
+    default: ''
+
+variables:
+  - name: terraformVersion
+    value: '1.14.5'
+  - name: workingDirectory
+    value: '$(System.DefaultWorkingDirectory)/${{ parameters.deploymentTarget }}/dev'
+  - group: terraform-credentials
+
+pool:
+  name: 'mylaptopagent'
+
+stages:
+  # ═══════════════════════════════════════════════
+  # Stage 1: Safety Check
+  # ═══════════════════════════════════════════════
+  - stage: SafetyCheck
+    displayName: '🔒 Safety Check'
+    jobs:
+      - job: ValidateDestroy
+        displayName: 'Validate Destroy Request'
+        steps:
+          - checkout: self
+
+          - task: PowerShell@2
+            displayName: 'Confirm Destroy'
+            inputs:
+              targetType: 'inline'
+              script: |
+                $confirmation = "${{ parameters.confirmDestroy }}"
+                $deployTarget = "${{ parameters.deploymentTarget }}"
+
+                Write-Host "╔═══════════════════════════════════════════════╗"
+                Write-Host "║  ⚠️  TERRAFORM DESTROY — SAFETY CHECK        ║"
+                Write-Host "╚═══════════════════════════════════════════════╝"
+                Write-Host ""
+                Write-Host "Deployment Target : $deployTarget"
+                Write-Host "Requested By      : $(Build.RequestedFor)"
+                Write-Host "Build Number      : $(Build.BuildNumber)"
+                Write-Host "Timestamp         : $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss UTC')"
+                Write-Host ""
+
+                # ─── Safety Gate: Must type DESTROY ───
+                if ($confirmation -ne "DESTROY") {
+                  Write-Host "##vso[task.logissue type=error]SAFETY CHECK FAILED!"
+                  Write-Host ""
+                  Write-Host "You must type 'DESTROY' in the confirmDestroy parameter to proceed."
+                  Write-Host "You entered: '$confirmation'"
+                  Write-Host ""
+                  Write-Host "This is a safety measure to prevent accidental destruction of infrastructure."
+                  Write-Host "Re-run the pipeline and type DESTROY (all caps) in the confirmDestroy field."
+                  exit 1
+                }
+
+                Write-Host "✅ Destroy confirmation received: '$confirmation'"
+                Write-Host ""
+
+                # ─── Destroy Order Warning ───
+                if ($deployTarget -eq "infra/platform") {
+                  Write-Host "╔═══════════════════════════════════════════════╗"
+                  Write-Host "║  ⚠️  WARNING: DESTROYING PLATFORM LAYER       ║"
+                  Write-Host "╠═══════════════════════════════════════════════╣"
+                  Write-Host "║                                               ║"
+                  Write-Host "║  Make sure you have ALREADY destroyed the     ║"
+                  Write-Host "║  App Layer (infra/envs-multiapp) FIRST!       ║"
+                  Write-Host "║                                               ║"
+                  Write-Host "║  Destroying platform before apps will cause   ║"
+                  Write-Host "║  broken dependencies and orphaned resources.  ║"
+                  Write-Host "║                                               ║"
+                  Write-Host "╚═══════════════════════════════════════════════╝"
+                }
+
+                # ─── Validate working directory ───
+                $workDir = "$(workingDirectory)"
+                if (!(Test-Path $workDir)) {
+                  Write-Host "##vso[task.logissue type=error]Directory not found: $workDir"
+                  exit 1
+                }
+                Write-Host "✅ Working directory exists: $workDir"
+
+                # ─── Check required files ───
+                $requiredFiles = @("main.tf", "variables.tf", "backend.tf")
+                $allFound = $true
+                foreach ($file in $requiredFiles) {
+                  $filePath = Join-Path $workDir $file
+                  if (!(Test-Path $filePath)) {
+                    Write-Host "##vso[task.logissue type=error]Required file missing: $file"
+                    $allFound = $false
+                  } else {
+                    Write-Host "  FOUND: $file"
+                  }
+                }
+                if (!$allFound) { exit 1 }
+
+                Write-Host ""
+                Write-Host "✅ Safety check PASSED — proceeding to destroy plan"
+
+  # ═══════════════════════════════════════════════
+  # Stage 2: Plan Destroy
+  # ═══════════════════════════════════════════════
+  - stage: PlanDestroy
+    displayName: '📋 Plan Destroy'
+    dependsOn: SafetyCheck
+    jobs:
+      - deployment: TerraformPlanDestroy
+        displayName: 'Terraform Plan -destroy'
+        environment: 'dev'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+                - task: TerraformInstaller@1
+                  displayName: 'Install Terraform'
+                  inputs:
+                    terraformVersion: $(terraformVersion)
+
+                # ─── Terraform Init ───
+                - task: PowerShell@2
+                  displayName: 'Terraform Init'
+                  inputs:
+                    targetType: 'inline'
+                    script: |
+                      Set-Location "$(workingDirectory)"
+
+                      $env:ARM_CLIENT_ID = "$(ARM_CLIENT_ID)"
+                      $env:ARM_CLIENT_SECRET = "$(ARM_CLIENT_SECRET)"
+                      $env:ARM_TENANT_ID = "$(ARM_TENANT_ID)"
+                      $env:ARM_SUBSCRIPTION_ID = "$(ARM_SUBSCRIPTION_ID)"
+
+                      Write-Host "==================================="
+                      Write-Host "TERRAFORM INIT (DESTROY)"
+                      Write-Host "==================================="
+                      Write-Host "Target          : ${{ parameters.deploymentTarget }}"
+                      Write-Host "Working Directory: $(Get-Location)"
+                      Write-Host ""
+
+                      terraform init -input=false -upgrade=false
+                      if ($LASTEXITCODE -ne 0) {
+                        Write-Host ""
+                        Write-Host "##vso[task.logissue type=error]Terraform init failed"
+                        Write-Host ""
+                        Write-Host "COMMON FIXES:"
+                        Write-Host "  1. Storage account doesn't exist → Create it (see workshop Part 4)"
+                        Write-Host "  2. 403 error → Add 'Storage Blob Data Contributor' role to SP"
+                        Write-Host "  3. DNS error → Check storage account name in backend.tf"
+                        exit 1
+                      }
+                      Write-Host "✅ Terraform initialized with remote backend"
+
+                # ─── Terraform Plan -destroy ───
+                - task: PowerShell@2
+                  displayName: 'Terraform Plan -destroy'
+                  inputs:
+                    targetType: 'inline'
+                    script: |
+                      Set-Location "$(workingDirectory)"
+
+                      $env:ARM_CLIENT_ID = "$(ARM_CLIENT_ID)"
+                      $env:ARM_CLIENT_SECRET = "$(ARM_CLIENT_SECRET)"
+                      $env:ARM_TENANT_ID = "$(ARM_TENANT_ID)"
+                      $env:ARM_SUBSCRIPTION_ID = "$(ARM_SUBSCRIPTION_ID)"
+
+                      $deployTarget = "${{ parameters.deploymentTarget }}"
+                      $varFilesParam = "${{ parameters.varFiles }}"
+
+                      # ─── Build var-file arguments ───
+                      $tfVarArgs = @()
+
+                      if ([string]::IsNullOrWhiteSpace($varFilesParam)) {
+                        if ($deployTarget -eq "infra/platform") {
+                          $tfVarArgs += "-var-file=dev.tfvars"
+                        } else {
+                          $tfVarArgs += "-var-file=base.dev.tfvars"
+                          $appFiles = Get-ChildItem -Name *.dev.tfvars | Where-Object { $_ -ne "base.dev.tfvars" } | Sort-Object
+                          foreach ($f in $appFiles) {
+                            $tfVarArgs += "-var-file=$f"
+                          }
+                        }
+                      } else {
+                        $files = $varFilesParam.Split(',')
+                        foreach ($f in $files) {
+                          $fileTrimmed = $f.Trim()
+                          if ($fileTrimmed -ne "") {
+                            $tfVarArgs += "-var-file=$fileTrimmed"
+                          }
+                        }
+                      }
+
+                      # ─── Build plan -destroy arguments ───
+                      $planArgs = @("plan", "-destroy")
+                      $planArgs += $tfVarArgs
+                      $planArgs += @(
+                        "-var", "subscription_id=$(ARM_SUBSCRIPTION_ID)",
+                        "-var", "tenant_id=$(ARM_TENANT_ID)",
+                        "-out=tfplan-destroy",
+                        "-input=false"
+                      )
+
+                      Write-Host "╔═══════════════════════════════════════════════╗"
+                      Write-Host "║  ⚠️  TERRAFORM DESTROY PLAN                   ║"
+                      Write-Host "╚═══════════════════════════════════════════════╝"
+                      Write-Host ""
+                      Write-Host "Deployment Target : $deployTarget"
+                      Write-Host "Working Directory : $(Get-Location)"
+                      Write-Host "Var Files Param   : '$varFilesParam'"
+                      Write-Host "Var Args          : $($tfVarArgs -join ', ')"
+                      Write-Host "Equivalent Command: terraform $($planArgs -join ' ')"
+                      Write-Host ""
+
+                      # ─── Verify var files exist ───
+                      $allExist = $true
+                      foreach ($arg in $tfVarArgs) {
+                        $varFile = $arg -replace '-var-file=', ''
+                        if (!(Test-Path $varFile)) {
+                          Write-Host "##vso[task.logissue type=error]Var file NOT FOUND: $varFile"
+                          $allExist = $false
+                        } else {
+                          Write-Host "Var file verified: $varFile"
+                        }
+                      }
+
+                      if (!$allExist) {
+                        Write-Host ""
+                        Write-Host "Available .tfvars files:"
+                        Get-ChildItem -Name *.tfvars
+                        exit 1
+                      }
+                      Write-Host ""
+
+                      & terraform @planArgs
+                      if ($LASTEXITCODE -ne 0) {
+                        Write-Host ""
+                        Write-Host "##vso[task.logissue type=error]Terraform destroy plan failed"
+                        Write-Host ""
+                        Write-Host "COMMON FIXES:"
+                        Write-Host "  1. Authentication error → Check variable group 'terraform-credentials'"
+                        Write-Host "  2. State file not found → Resources may already be destroyed"
+                        Write-Host "  3. Backend error → Check storage account exists and SP has access"
+                        exit 1
+                      }
+
+                      Write-Host ""
+                      Write-Host "╔═══════════════════════════════════════════════╗"
+                      Write-Host "║  RESOURCES TO BE DESTROYED                   ║"
+                      Write-Host "╚═══════════════════════════════════════════════╝"
+                      Write-Host ""
+                      terraform show tfplan-destroy
+
+                      Write-Host ""
+                      Write-Host "⚠️  The above resources will be PERMANENTLY DELETED in the next stage!"
+
+  # ═══════════════════════════════════════════════
+  # Stage 3: Execute Destroy
+  # ═══════════════════════════════════════════════
+  - stage: ExecuteDestroy
+    displayName: '🔴 DESTROY Infrastructure'
+    dependsOn: PlanDestroy
+    jobs:
+      - deployment: TerraformDestroy
+        displayName: 'Terraform Destroy'
+        environment: 'dev'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+                - task: TerraformInstaller@1
+                  displayName: 'Install Terraform'
+                  inputs:
+                    terraformVersion: $(terraformVersion)
+
+                # ─── Terraform Init ───
+                - task: PowerShell@2
+                  displayName: 'Terraform Init'
+                  inputs:
+                    targetType: 'inline'
+                    script: |
+                      Set-Location "$(workingDirectory)"
+
+                      $env:ARM_CLIENT_ID = "$(ARM_CLIENT_ID)"
+                      $env:ARM_CLIENT_SECRET = "$(ARM_CLIENT_SECRET)"
+                      $env:ARM_TENANT_ID = "$(ARM_TENANT_ID)"
+                      $env:ARM_SUBSCRIPTION_ID = "$(ARM_SUBSCRIPTION_ID)"
+
+                      Write-Host "Initializing Terraform..."
+                      terraform init -input=false -upgrade=false
+                      if ($LASTEXITCODE -ne 0) {
+                        Write-Host "##vso[task.logissue type=error]Terraform init failed"
+                        exit 1
+                      }
+                      Write-Host "✅ Terraform initialized"
+
+                # ─── Terraform Plan -destroy (re-plan for safety) ───
+                - task: PowerShell@2
+                  displayName: 'Terraform Plan -destroy (Re-plan)'
+                  inputs:
+                    targetType: 'inline'
+                    script: |
+                      Set-Location "$(workingDirectory)"
+
+                      $env:ARM_CLIENT_ID = "$(ARM_CLIENT_ID)"
+                      $env:ARM_CLIENT_SECRET = "$(ARM_CLIENT_SECRET)"
+                      $env:ARM_TENANT_ID = "$(ARM_TENANT_ID)"
+                      $env:ARM_SUBSCRIPTION_ID = "$(ARM_SUBSCRIPTION_ID)"
+
+                      $deployTarget = "${{ parameters.deploymentTarget }}"
+                      $varFilesParam = "${{ parameters.varFiles }}"
+
+                      # ─── Build var-file arguments ───
+                      $tfVarArgs = @()
+
+                      if ([string]::IsNullOrWhiteSpace($varFilesParam)) {
+                        if ($deployTarget -eq "infra/platform") {
+                          $tfVarArgs += "-var-file=dev.tfvars"
+                        } else {
+                          $tfVarArgs += "-var-file=base.dev.tfvars"
+                          $appFiles = Get-ChildItem -Name *.dev.tfvars | Where-Object { $_ -ne "base.dev.tfvars" } | Sort-Object
+                          foreach ($f in $appFiles) {
+                            $tfVarArgs += "-var-file=$f"
+                          }
+                        }
+                      } else {
+                        $files = $varFilesParam.Split(',')
+                        foreach ($f in $files) {
+                          $fileTrimmed = $f.Trim()
+                          if ($fileTrimmed -ne "") {
+                            $tfVarArgs += "-var-file=$fileTrimmed"
+                          }
+                        }
+                      }
+
+                      # ─── Re-plan destroy to get fresh plan file ───
+                      $planArgs = @("plan", "-destroy")
+                      $planArgs += $tfVarArgs
+                      $planArgs += @(
+                        "-var", "subscription_id=$(ARM_SUBSCRIPTION_ID)",
+                        "-var", "tenant_id=$(ARM_TENANT_ID)",
+                        "-out=tfplan-destroy",
+                        "-input=false"
+                      )
+
+                      Write-Host "Re-planning destroy to generate fresh plan file..."
+                      Write-Host ""
+
+                      & terraform @planArgs
+                      if ($LASTEXITCODE -ne 0) {
+                        Write-Host "##vso[task.logissue type=error]Terraform destroy re-plan failed"
+                        exit 1
+                      }
+
+                      Write-Host ""
+                      Write-Host "✅ Destroy plan file generated: tfplan-destroy"
+
+                # ─── Terraform Apply (Destroy) ───
+                - task: PowerShell@2
+                  displayName: 'Terraform Apply -destroy'
+                  inputs:
+                    targetType: 'inline'
+                    script: |
+                      Set-Location "$(workingDirectory)"
+
+                      $env:ARM_CLIENT_ID = "$(ARM_CLIENT_ID)"
+                      $env:ARM_CLIENT_SECRET = "$(ARM_CLIENT_SECRET)"
+                      $env:ARM_TENANT_ID = "$(ARM_TENANT_ID)"
+                      $env:ARM_SUBSCRIPTION_ID = "$(ARM_SUBSCRIPTION_ID)"
+
+                      $deployTarget = "${{ parameters.deploymentTarget }}"
+
+                      Write-Host "╔═══════════════════════════════════════════════╗"
+                      Write-Host "║  🔴 DESTROYING INFRASTRUCTURE                ║"
+                      Write-Host "╠═══════════════════════════════════════════════╣"
+                      Write-Host "║  Target      : $deployTarget"
+                      Write-Host "║  Environment : dev"
+                      Write-Host "║  Destroyed By: $(Build.RequestedFor)"
+                      Write-Host "║  Build       : $(Build.BuildNumber)"
+                      Write-Host "║  Timestamp   : $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss UTC')"
+                      Write-Host "╚═══════════════════════════════════════════════╝"
+                      Write-Host ""
+
+                      terraform apply -input=false -auto-approve tfplan-destroy
+                      if ($LASTEXITCODE -ne 0) {
+                        Write-Host ""
+                        Write-Host "##vso[task.logissue type=error]Terraform destroy failed!"
+                        Write-Host ""
+                        Write-Host "IMPORTANT:"
+                        Write-Host "  Some resources may have been partially destroyed."
+                        Write-Host "  1. Check Azure Portal for remaining resources"
+                        Write-Host "  2. Run 'terraform plan -destroy' to see what's left"
+                        Write-Host "  3. Fix the issue and re-run this pipeline"
+                        Write-Host ""
+                        Write-Host "  DO NOT manually delete resources — let Terraform manage them."
+                        exit 1
+                      }
+
+                      Write-Host ""
+                      Write-Host "╔═══════════════════════════════════════════════╗"
+                      Write-Host "║  ✅ INFRASTRUCTURE DESTROYED SUCCESSFULLY     ║"
+                      Write-Host "╠═══════════════════════════════════════════════╣"
+                      Write-Host "║  Target      : $deployTarget"
+                      Write-Host "║  Environment : dev"
+                      Write-Host "║  Destroyed By: $(Build.RequestedFor)"
+                      Write-Host "║  Timestamp   : $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss UTC')"
+                      Write-Host "╚═══════════════════════════════════════════════╝"
+                      Write-Host ""
+
+                      # ─── Show remaining state ───
+                      Write-Host "==================================="
+                      Write-Host "REMAINING STATE CHECK"
+                      Write-Host "==================================="
+                      $stateList = terraform state list 2>&1
+                      if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($stateList)) {
+                        Write-Host "✅ State is empty — all resources destroyed"
+                      } else {
+                        Write-Host "⚠️  Some resources may still be in state:"
+                        Write-Host $stateList
+                        Write-Host ""
+                        Write-Host "Run 'terraform destroy' again if needed"
+                      }
+
+                      Write-Host ""
+                      Write-Host "==================================="
+                      Write-Host "TERRAFORM OUTPUTS (should be empty)"
+                      Write-Host "==================================="
+                      terraform output 2>&1
+
+  # ═══════════════════════════════════════════════
+  # Stage 4: Post-Destroy Validation
+  # ═══════════════════════════════════════════════
+  - stage: PostDestroy
+    displayName: 'Post-Destroy Validation'
+    dependsOn: ExecuteDestroy
+    condition: succeeded()
+    jobs:
+      - job: ValidateDestroy
+        displayName: 'Validate Destruction'
+        steps:
+          - task: PowerShell@2
+            displayName: 'Destruction Summary'
+            inputs:
+              targetType: 'inline'
+              script: |
+                $deployTarget = "${{ parameters.deploymentTarget }}"
+
+                Write-Host ""
+                Write-Host "╔═══════════════════════════════════════════════╗"
+                Write-Host "║         DESTRUCTION COMPLETE                  ║"
+                Write-Host "╠═══════════════════════════════════════════════╣"
+                Write-Host "║                                               ║"
+                Write-Host "║  Target      : $deployTarget"
+                Write-Host "║  Environment : dev"
+                Write-Host "║  Build       : $(Build.BuildNumber)"
+                Write-Host "║  Destroyed By: $(Build.RequestedFor)"
+                Write-Host "║  Timestamp   : $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss UTC')"
+                Write-Host "║                                               ║"
+                Write-Host "╚═══════════════════════════════════════════════╝"
+                Write-Host ""
+                Write-Host "==================================="
+                Write-Host "VERIFICATION STEPS"
+                Write-Host "==================================="
+                Write-Host ""
+
+                if ($deployTarget -eq "infra/platform") {
+                  Write-Host "Platform Layer has been destroyed."
+                  Write-Host ""
+                  Write-Host "Please verify in Azure Portal:"
+                  Write-Host "  1. Resource Group 'contoso-platform-rg-dev' is deleted"
+                  Write-Host "  2. Virtual Network is removed"
+                  Write-Host "  3. Log Analytics Workspace is removed"
+                  Write-Host "  4. Key Vault is in soft-delete (purge after 90 days)"
+                  Write-Host ""
+                  Write-Host "NOTE: Key Vault uses soft-delete by default."
+                  Write-Host "  To permanently purge: az keyvault purge --name <vault-name>"
+                } else {
+                  Write-Host "Multi-App Layer has been destroyed."
+                  Write-Host ""
+                  Write-Host "Please verify in Azure Portal:"
+                  Write-Host "  1. App team resources (AKS, CosmosDB, App Service) are deleted"
+                  Write-Host "  2. Resource Group 'contoso-apps-rg-dev' is deleted"
+                  Write-Host ""
+                  Write-Host "NEXT: If you also want to destroy the Platform Layer:"
+                  Write-Host "  Run this pipeline again with: deploymentTarget = infra/platform"
+                }
+
+                Write-Host ""
+                Write-Host "==================================="
+                Write-Host "STATE FILE"
+                Write-Host "==================================="
+                Write-Host "The Terraform state file still exists in blob storage."
+                Write-Host "This is expected — the state file records that resources are destroyed."
+                Write-Host "Do NOT manually delete the state file."
+                Write-Host ""
+                Write-Host "To re-deploy, simply run the CD Apply pipeline again."
+                Write-Host ""
+                Write-Host "View full details:"
+                Write-Host "  $(System.TeamFoundationCollectionUri)$(System.TeamProject)/_build/results?buildId=$(Build.BuildId)"
