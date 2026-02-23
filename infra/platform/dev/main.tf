@@ -88,7 +88,7 @@ provider "azuread" {
 #    App teams have their OWN resource groups (see Layer 2).
 # =============================================================================
 resource "azurerm_resource_group" "main" {
-  name     = "contoso-platform-rg-${var.environment}"
+  name     = "devops-platform-rg-${var.environment}"
   location = var.location
   tags     = module.global_standards.common_tags
 }
