@@ -249,7 +249,13 @@ stages:
                       # ─── Build complete argument list ───
                       $planArgs = @("plan")
                       $planArgs += $tfVarArgs
-                      $planArgs += @("-out=tfplan-apply", "-input=false")
+                      $planArgs += @(
+                        "-var", "subscription_id=$(ARM_SUBSCRIPTION_ID)",
+                        "-var", "tenant_id=$(ARM_TENANT_ID)",
+                        "-out=tfplan",
+                        "-input=false",
+                        "-detailed-exitcode"
+                      )
 
                       Write-Host "==================================="
                       Write-Host "TERRAFORM PLAN (PRE-APPLY CHECK)"
