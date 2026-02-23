@@ -218,7 +218,7 @@ stages:
         displayName: 'Apply Terraform Changes'
         # [ADDED] Uses Azure DevOps Environment for approval gates
         # Go to Pipelines > Environments > 'ecom-app-dev' to configure approvals
-        environment: 'ecom-app-dev'
+        environment: 'dev'
         strategy:
           runOnce:
             deploy:
