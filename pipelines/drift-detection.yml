@@ -33,6 +33,10 @@ pool:
   name: 'mylaptopagent'
 
 stages:
+  # ═══════════════════════════════════════════════════════════════
+  #  STAGE 1: Standard Terraform Drift Detection
+  #  Detects: modified or deleted managed resources
+  # ═══════════════════════════════════════════════════════════════
   - stage: DriftDetection
     displayName: 'Drift Detection - ${{ parameters.deploymentTarget }}'
     jobs:
@@ -127,16 +131,268 @@ stages:
                   Write-Host ""
                   Write-Host "Review the plan output above to see exactly what changed."
 
-                  # Optional: Send Teams notification
-                  # $webhookUrl = "$(TEAMS_WEBHOOK_URL)"
-                  # if ($webhookUrl) {
-                  #   $body = @{
-                  #     text = "⚠️ DRIFT DETECTED in $deployTarget/dev! Manual changes found in Azure. Pipeline: $(System.TeamFoundationCollectionUri)$(System.TeamProject)/_build/results?buildId=$(Build.BuildId)"
-                  #   } | ConvertTo-Json
-                  #   Invoke-RestMethod -Uri $webhookUrl -Method Post -Body $body -ContentType 'application/json'
-                  # }
-
                 } elseif ($exitCode -eq 1) {
                   Write-Host "##vso[task.logissue type=error]Terraform plan failed during drift detection"
                   exit 1
                 }
+
+  # ═══════════════════════════════════════════════════════════════
+  #  STAGE 2: Unmanaged Resource Audit
+  #  Detects: resources ADDED manually in Azure Portal
+  #  that Terraform doesn't know about
+  #  ✅ NO SERVICE CONNECTION NEEDED - uses az login with SP creds
+  # ═══════════════════════════════════════════════════════════════
+  - stage: UnmanagedResourceAudit
+    displayName: 'Unmanaged Resource Audit'
+    dependsOn: DriftDetection
+    condition: always()
+    jobs:
+      - job: AuditUnmanaged
+        displayName: 'Detect Manually Added Azure Resources'
+        steps:
+          - checkout: self
+
+          - task: TerraformInstaller@1
+            displayName: 'Install Terraform'
+            inputs:
+              terraformVersion: $(terraformVersion)
+
+          - task: PowerShell@2
+            displayName: 'Terraform Init (for state access)'
+            inputs:
+              targetType: 'inline'
+              script: |
+                Set-Location "$(workingDirectory)"
+                $env:ARM_CLIENT_ID = "$(ARM_CLIENT_ID)"
+                $env:ARM_CLIENT_SECRET = "$(ARM_CLIENT_SECRET)"
+                $env:ARM_TENANT_ID = "$(ARM_TENANT_ID)"
+                $env:ARM_SUBSCRIPTION_ID = "$(ARM_SUBSCRIPTION_ID)"
+
+                terraform init -input=false -upgrade=false
+                if ($LASTEXITCODE -ne 0) { exit 1 }
+
+          - task: PowerShell@2
+            displayName: 'Audit Azure for Unmanaged Resources'
+            inputs:
+              targetType: 'inline'
+              script: |
+                Set-Location "$(workingDirectory)"
+
+                # ──────────────────────────────────────────────
+                # Authenticate Azure CLI using Service Principal
+                # (Same creds as Terraform - NO service connection needed)
+                # ──────────────────────────────────────────────
+                $env:ARM_CLIENT_ID = "$(ARM_CLIENT_ID)"
+                $env:ARM_CLIENT_SECRET = "$(ARM_CLIENT_SECRET)"
+                $env:ARM_TENANT_ID = "$(ARM_TENANT_ID)"
+                $env:ARM_SUBSCRIPTION_ID = "$(ARM_SUBSCRIPTION_ID)"
+
+                Write-Host "🔐 Logging into Azure CLI with Service Principal..."
+                az login --service-principal `
+                  --username "$(ARM_CLIENT_ID)" `
+                  --password "$(ARM_CLIENT_SECRET)" `
+                  --tenant "$(ARM_TENANT_ID)" `
+                  --output none
+
+                if ($LASTEXITCODE -ne 0) {
+                  Write-Host "##vso[task.logissue type=error]Azure CLI login failed!"
+                  exit 1
+                }
+
+                az account set --subscription "$(ARM_SUBSCRIPTION_ID)"
+                Write-Host "✅ Azure CLI authenticated successfully"
+                Write-Host ""
+
+                $rgName = "devops-platform-rg-dev"
+                $unmanagedFound = $false
+
+                Write-Host "╔═══════════════════════════════════════════════╗"
+                Write-Host "║     UNMANAGED RESOURCE AUDIT                 ║"
+                Write-Host "╠═══════════════════════════════════════════════╣"
+                Write-Host "║  Scanning for resources NOT in Terraform...  ║"
+                Write-Host "╚═══════════════════════════════════════════════╝"
+                Write-Host ""
+
+                # ──────────────────────────────────────────────
+                # 1. Export Terraform state as JSON
+                # ──────────────────────────────────────────────
+                Write-Host "📋 Reading Terraform state..."
+                $tfStateRaw = terraform show -json 2>$null
+                if (-not $tfStateRaw) {
+                  Write-Host "##vso[task.logissue type=error]Failed to read Terraform state"
+                  exit 1
+                }
+                $tfStateJson = $tfStateRaw | ConvertFrom-Json
+
+                # ──────────────────────────────────────────────
+                # 2. Collect ALL managed resource IDs from state
+                # ──────────────────────────────────────────────
+                $tfSubnetIds = @()
+                $tfNsgIds = @()
+                $tfAllIds = @()
+
+                function Collect-Resources($resources) {
+                  foreach ($resource in $resources) {
+                    if ($resource.values.id) {
+                      $id = $resource.values.id.ToLower()
+                      $script:tfAllIds += $id
+                      if ($resource.type -eq "azurerm_subnet") {
+                        $script:tfSubnetIds += $id
+                      }
+                      if ($resource.type -eq "azurerm_network_security_group") {
+                        $script:tfNsgIds += $id
+                      }
+                    }
+                  }
+                }
+
+                # Root module resources
+                if ($tfStateJson.values.root_module.resources) {
+                  Collect-Resources $tfStateJson.values.root_module.resources
+                }
+
+                # Child module resources (your networking modules)
+                if ($tfStateJson.values.root_module.child_modules) {
+                  foreach ($module in $tfStateJson.values.root_module.child_modules) {
+                    if ($module.resources) {
+                      Collect-Resources $module.resources
+                    }
+                    # Handle nested child modules
+                    if ($module.child_modules) {
+                      foreach ($nestedModule in $module.child_modules) {
+                        if ($nestedModule.resources) {
+                          Collect-Resources $nestedModule.resources
+                        }
+                      }
+                    }
+                  }
+                }
+
+                Write-Host "📋 Terraform manages $($tfSubnetIds.Count) subnet(s), $($tfNsgIds.Count) NSG(s), $($tfAllIds.Count) total resource(s)"
+                Write-Host ""
+
+                # ──────────────────────────────────────────────
+                # 3. AUDIT SUBNETS - Check every VNet
+                # ──────────────────────────────────────────────
+                Write-Host "═══════════════════════════════════════════════"
+                Write-Host "  SUBNET AUDIT"
+                Write-Host "═══════════════════════════════════════════════"
+
+                $vnets = az network vnet list --resource-group $rgName --query "[].name" -o tsv 2>$null
+
+                if ($vnets) {
+                  foreach ($vnet in $vnets) {
+                    Write-Host ""
+                    Write-Host "🔍 VNet: $vnet"
+                    Write-Host "   ─────────────────────────────────────"
+
+                    $azureSubnets = az network vnet subnet list `
+                      --resource-group $rgName `
+                      --vnet-name $vnet `
+                      --query "[].{name:name, id:id, prefix:addressPrefix}" `
+                      -o json 2>$null | ConvertFrom-Json
+
+                    foreach ($subnet in $azureSubnets) {
+                      $subnetIdLower = $subnet.id.ToLower()
+                      if ($subnetIdLower -notin $tfSubnetIds) {
+                        $unmanagedFound = $true
+                        Write-Host "   ⚠️  UNMANAGED: $($subnet.name) ($($subnet.prefix))" -ForegroundColor Yellow
+                        Write-Host "      ID: $($subnet.id)"
+                        Write-Host "##vso[task.logissue type=warning]UNMANAGED SUBNET: '$($subnet.name)' ($($subnet.prefix)) in VNet '$vnet'"
+                      } else {
+                        Write-Host "   ✅ $($subnet.name) ($($subnet.prefix))"
+                      }
+                    }
+                  }
+                } else {
+                  Write-Host "   No VNets found in $rgName"
+                }
+
+                Write-Host ""
+
+                # ──────────────────────────────────────────────
+                # 4. AUDIT NSGs
+                # ──────────────────────────────────────────────
+                Write-Host "═══════════════════════════════════════════════"
+                Write-Host "  NSG AUDIT"
+                Write-Host "═══════════════════════════════════════════════"
+
+                $azureNsgs = az network nsg list `
+                  --resource-group $rgName `
+                  --query "[].{name:name, id:id}" `
+                  -o json 2>$null | ConvertFrom-Json
+
+                if ($azureNsgs) {
+                  foreach ($nsg in $azureNsgs) {
+                    $nsgIdLower = $nsg.id.ToLower()
+                    if ($nsgIdLower -notin $tfNsgIds) {
+                      $unmanagedFound = $true
+                      Write-Host "   ⚠️  UNMANAGED: $($nsg.name)" -ForegroundColor Yellow
+                      Write-Host "##vso[task.logissue type=warning]UNMANAGED NSG: '$($nsg.name)'"
+                    } else {
+                      Write-Host "   ✅ $($nsg.name)"
+                    }
+                  }
+                } else {
+                  Write-Host "   No NSGs found in $rgName"
+                }
+
+                Write-Host ""
+
+                # ──────────────────────────────────────────────
+                # 5. AUDIT ALL TOP-LEVEL RESOURCES in RG
+                # ──────────────────────────────────────────────
+                Write-Host "═══════════════════════════════════════════════"
+                Write-Host "  FULL RESOURCE GROUP AUDIT"
+                Write-Host "═══════════════════════════════════════════════"
+
+                $azureResources = az resource list `
+                  --resource-group $rgName `
+                  --query "[].{name:name, type:type, id:id}" `
+                  -o json 2>$null | ConvertFrom-Json
+
+                $unmanagedResources = @()
+                foreach ($res in $azureResources) {
+                  $resIdLower = $res.id.ToLower()
+                  if ($resIdLower -notin $tfAllIds) {
+                    $unmanagedResources += $res
+                  }
+                }
+
+                if ($unmanagedResources.Count -gt 0) {
+                  $unmanagedFound = $true
+                  Write-Host "   ⚠️  $($unmanagedResources.Count) unmanaged top-level resource(s):" -ForegroundColor Yellow
+                  foreach ($res in $unmanagedResources) {
+                    Write-Host "       - [$($res.type)] $($res.name)" -ForegroundColor Yellow
+                    Write-Host "##vso[task.logissue type=warning]UNMANAGED RESOURCE: [$($res.type)] $($res.name)"
+                  }
+                } else {
+                  Write-Host "   ✅ All top-level resources are managed by Terraform"
+                }
+
+                Write-Host ""
+
+                # ──────────────────────────────────────────────
+                # 6. FINAL SUMMARY
+                # ──────────────────────────────────────────────
+                if ($unmanagedFound) {
+                  Write-Host "╔═══════════════════════════════════════════════╗" -ForegroundColor Yellow
+                  Write-Host "║  ⚠️  UNMANAGED RESOURCES DETECTED!           ║" -ForegroundColor Yellow
+                  Write-Host "║  Someone added resources via Azure Portal!   ║" -ForegroundColor Yellow
+                  Write-Host "╠═══════════════════════════════════════════════╣" -ForegroundColor Yellow
+                  Write-Host "║  ACTION REQUIRED:                            ║" -ForegroundColor Yellow
+                  Write-Host "║  1. terraform import <res> to adopt in code  ║" -ForegroundColor Yellow
+                  Write-Host "║  2. Delete from Azure if unauthorized        ║" -ForegroundColor Yellow
+                  Write-Host "╚═══════════════════════════════════════════════╝" -ForegroundColor Yellow
+                  Write-Host "##vso[task.complete result=SucceededWithIssues;]Unmanaged resources detected"
+                } else {
+                  Write-Host "╔═══════════════════════════════════════════════╗"
+                  Write-Host "║  ✅ ALL RESOURCES MANAGED BY TERRAFORM       ║"
+                  Write-Host "║  No unauthorized resources found.            ║"
+                  Write-Host "╚═══════════════════════════════════════════════╝"
+                }
+
+                # ──────────────────────────────────────────────
+                # 7. Logout Azure CLI (cleanup)
+                # ──────────────────────────────────────────────
+                az logout --output none 2>$null
