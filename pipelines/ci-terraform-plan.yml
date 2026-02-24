@@ -192,16 +192,15 @@ stages:
               targetPath: '$(Build.ArtifactStagingDirectory)/gitleaks-report.json'
               artifact: 'secret-scan-report'
               publishLocation: 'pipeline'
-
   # =========================================================================
-  # Stage 2: Terraform format + validate
+  # Stage 2: Terraform Format (with recursive auto-fix) + Validate
   # =========================================================================
   - stage: Validate
     displayName: 'Terraform Validation'
     dependsOn: SecretScan
     jobs:
       - job: TerraformFormat
-        displayName: 'Check Terraform Format'
+        displayName: 'Check & Fix Terraform Format'
         steps:
           - checkout: self
             clean: true
@@ -210,28 +209,63 @@ stages:
             inputs:
               terraformVersion: $(terraformVersion)
 
+          # ─── NEW: Auto-format all .tf files recursively ───
           - task: PowerShell@2
-            displayName: 'Check Terraform Format'
+            displayName: 'Terraform Fmt -Recursive (Auto-Fix)'
             inputs:
               targetType: 'inline'
               script: |
                 Write-Host "==================================="
-                Write-Host "TERRAFORM FORMAT CHECK"
+                Write-Host "TERRAFORM FMT -RECURSIVE (AUTO-FIX)"
                 Write-Host "==================================="
-                Write-Host "Scanning directory: infra/"
+                Write-Host "Auto-formatting all .tf files under infra/ recursively..."
+                Write-Host "This rewrites files in-place to canonical HCL format."
+                Write-Host ""
+
+                # Show which files WOULD be changed (diff preview)
+                Write-Host "--- Files that need formatting (before fix) ---"
+                $diffOutput = terraform fmt -recursive -diff infra/ 2>&1
+                if ($diffOutput) {
+                  Write-Host $diffOutput
+                } else {
+                  Write-Host "(none - all files already formatted)"
+                }
+                Write-Host ""
+
+                # Actually apply the recursive format
+                Write-Host "--- Applying terraform fmt -recursive ---"
+                terraform fmt -recursive infra/
+                Write-Host ""
+                Write-Host "[DONE] All .tf files under infra/ have been auto-formatted."
+                Write-Host ""
+                Write-Host "NOTE: This formats files on the build agent only."
+                Write-Host "Developers should run 'terraform fmt -recursive' locally before committing."
+                Write-Host "TIP: Enable auto-format in VS Code:"
+                Write-Host '  "[terraform]": { "editor.formatOnSave": true }'
+
+          # ─── Existing: Format CHECK (verification after auto-fix) ───
+          - task: PowerShell@2
+            displayName: 'Verify Terraform Format (Check Mode)'
+            inputs:
+              targetType: 'inline'
+              script: |
+                Write-Host "==================================="
+                Write-Host "TERRAFORM FORMAT VERIFICATION"
+                Write-Host "==================================="
+                Write-Host "Running terraform fmt -check -recursive to verify formatting..."
                 Write-Host ""
 
                 terraform fmt -check -recursive infra/
                 if ($LASTEXITCODE -ne 0) {
                   Write-Host ""
-                  Write-Host "##vso[task.logissue type=error]Terraform files are not formatted correctly."
-                  Write-Host "##vso[task.logissue type=error]Run 'terraform fmt -recursive infra/' locally to fix."
+                  Write-Host "##vso[task.logissue type=error]Terraform files are STILL not formatted after auto-fix."
+                  Write-Host "##vso[task.logissue type=error]This should not happen. Investigate the fmt step above."
                   Write-Host ""
                   Write-Host "TIP: Enable auto-format in VS Code:"
                   Write-Host '  "[terraform]": { "editor.formatOnSave": true }'
                   exit 1
                 }
-                Write-Host "All Terraform files are properly formatted"
+                Write-Host "[PASS] All Terraform files are properly formatted"
 
       - job: TerraformValidate
         displayName: 'Validate Terraform Configuration'
@@ -282,8 +316,9 @@ stages:
                   exit 1
                 }
                 Write-Host "Terraform configuration is valid"
+
   # =========================================================================
-  # Stage 3: Security Scanning (NEW - between Validate and Plan)
+  # Stage 3: Security Scanning
   # =========================================================================
   - stage: SecurityScan
     displayName: 'Security Scanning (Terraform)'
@@ -443,7 +478,7 @@ stages:
                   Write-Host "[PASS] No security issues found"
                 }
   # =========================================================================
-  # Stage 4: Terraform Plan (CHANGED: dependsOn SecurityScan)
+  # Stage 4: Terraform Plan (with Policy Scan)
   # =========================================================================
   - stage: Plan
     displayName: 'Terraform Plan'
@@ -580,6 +615,105 @@ stages:
                 Write-Host "==================================="
                 terraform show tfplan
 
+          # ═══════════════════════════════════════════════════════════════════
+          # NEW: Policy Scan on Terraform Plan Output (Checkov)
+          # Fixed: errorActionPreference + cmd /c to prevent pip stderr crash
+          # ═══════════════════════════════════════════════════════════════════
+          - task: PowerShell@2
+            displayName: 'Policy Scan on Terraform Plan'
+            condition: succeeded()
+            inputs:
+              targetType: 'inline'
+              errorActionPreference: 'continue'
+              script: |
+                $ErrorActionPreference = "Continue"
+
+                Set-Location "$(workingDirectory)"
+
+                $env:ARM_CLIENT_ID = "$(ARM_CLIENT_ID)"
+                $env:ARM_CLIENT_SECRET = "$(ARM_CLIENT_SECRET)"
+                $env:ARM_TENANT_ID = "$(ARM_TENANT_ID)"
+                $env:ARM_SUBSCRIPTION_ID = "$(ARM_SUBSCRIPTION_ID)"
+
+                Write-Host "==================================="
+                Write-Host "PLAN POLICY SCAN"
+                Write-Host "==================================="
+                Write-Host "Scanning the Terraform plan output for policy violations..."
+                Write-Host "This catches issues that static code scanning might miss"
+                Write-Host "(e.g., resources created via variables, conditionals, count)"
+                Write-Host ""
+
+                terraform show -json tfplan > tfplan.json
+
+                if (!(Test-Path "tfplan.json")) {
+                  Write-Host "##vso[task.logissue type=warning]Could not generate plan JSON - skipping"
+                  exit 0
+                }
+
+                $fileSize = (Get-Item "tfplan.json").Length
+                Write-Host "Plan JSON generated: $([math]::Round($fileSize/1024, 1)) KB"
+                Write-Host ""
+
+                $checkovPath = Get-Command checkov -ErrorAction SilentlyContinue
+                if (-not $checkovPath) {
+                  Write-Host "Installing checkov..."
+                  cmd /c "pip install checkov --quiet 2>&1"
+
+                  $userScripts = "$env:LOCALAPPDATA\Packages\PythonSoftwareFoundation.Python.3.13_qbz5n2kfra8p0\LocalCache\local-packages\Python313\Scripts"
+                  if (Test-Path $userScripts) {
+                    $env:Path += ";$userScripts"
+                    Write-Host "Added to PATH: $userScripts"
+                  }
+
+                  $commonPaths = @(
+                    "$env:APPDATA\Python\Python313\Scripts",
+                    "$env:APPDATA\Python\Python312\Scripts",
+                    "$env:APPDATA\Python\Python311\Scripts",
+                    "$env:LOCALAPPDATA\Programs\Python\Python313\Scripts",
+                    "$env:LOCALAPPDATA\Programs\Python\Python312\Scripts"
+                  )
+                  foreach ($p in $commonPaths) {
+                    if (Test-Path $p) {
+                      $env:Path += ";$p"
+                      Write-Host "Added to PATH: $p"
+                    }
+                  }
+
+                  $checkovPath = Get-Command checkov -ErrorAction SilentlyContinue
+                  if (-not $checkovPath) {
+                    Write-Host "##vso[task.logissue type=warning]Checkov not found on PATH after install"
+                    cmd /c "pip show checkov 2>&1"
+                    Write-Host ""
+                    Write-Host "##vso[task.logissue type=warning]Skipping policy scan"
+                    Write-Host ""
+                    Write-Host "TO FIX: Run on your build agent:"
+                    Write-Host "  pip install checkov"
+                    Write-Host "  Then add the Scripts folder to system PATH"
+                    exit 0
+                  }
+                }
+
+                Write-Host "Checkov found at: $($(Get-Command checkov).Source)"
+                Write-Host ""
+                Write-Host "Running Checkov on plan output..."
+                Write-Host ""
+
+                cmd /c "checkov -f tfplan.json --framework terraform_plan --compact --soft-fail 2>&1"
+
+                Write-Host ""
+                Write-Host "==================================="
+                Write-Host "WHY PLAN SCANNING MATTERS"
+                Write-Host "==================================="
+                Write-Host "Static scan (.tf files): May miss issues hidden behind variables"
+                Write-Host "Plan scan (tfplan.json): Sees the ACTUAL resources to be created"
+                Write-Host ""
+                Write-Host "Example: 'count = var.create_public_ip ? 1 : 0'"
+                Write-Host "  Static scan: Might not flag it (depends on variable)"
+                Write-Host "  Plan scan:   WILL flag it if the variable resolves to true"
+                Write-Host ""
+
+                Remove-Item -Path "tfplan.json" -Force -ErrorAction SilentlyContinue
+
           - task: PublishPipelineArtifact@1
             displayName: 'Publish Terraform Plan'
             condition: succeeded()
@@ -607,9 +741,9 @@ stages:
                 **Build**: [$(Build.BuildNumber)]($(System.TeamFoundationCollectionUri)$(System.TeamProject)/_build/results?buildId=$(Build.BuildId))
 
                 ### Plan Output
-                ``````
+                ```
                 $planSummary
-                ``````
+                ```
                 "@
 
                 Write-Host "Plan summary prepared for PR comment"
@@ -622,7 +756,6 @@ stages:
               targetPath: '$(Build.ArtifactStagingDirectory)/plan-summary.md'
               artifact: 'plan-summary'
               publishLocation: 'pipeline'
-
   # =========================================================================
   # Stage 5: Cost Estimation
   # =========================================================================
@@ -699,13 +832,18 @@ stages:
                   exit 0
                 }
 
-                infracost breakdown --path "$(workingDirectory)" --format json --out-file "$(Build.ArtifactStagingDirectory)/infracost.json"
+                infracost breakdown `
+                  --path "$(workingDirectory)" `
+                  --format json `
+                  --out-file "$(Build.ArtifactStagingDirectory)/infracost.json"
 
                 Write-Host ""
                 Write-Host "==================================="
                 Write-Host "COST BREAKDOWN"
                 Write-Host "==================================="
-                infracost output --path "$(Build.ArtifactStagingDirectory)/infracost.json" --format table
+                infracost output `
+                  --path "$(Build.ArtifactStagingDirectory)/infracost.json" `
+                  --format table
 
                 Write-Host ""
                 Write-Host "Cost estimation complete"

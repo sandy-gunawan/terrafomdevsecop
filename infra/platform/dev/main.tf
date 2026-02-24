@@ -21,7 +21,7 @@
 #    │          All read VNets from Layer 1 via data sources            │
 #    └─────────────────────────────────────────────────────────────────┘
 #
-# 🎓 WHY SEPARATE PLATFORM LAYER?
+# 🎓 WHY SEPARATE PLATFORM LAYER? 
 #    1. Blast radius: If an app deployment fails, VNets are safe
 #    2. Permissions: Platform team locks down networking, app teams can't touch it
 #    3. Independence: App teams deploy independently (Pattern 1 & 2 are symmetric)
@@ -137,7 +137,7 @@ module "networking" {
       service_endpoints = ["Microsoft.Sql", "Microsoft.Storage"]
     }
   }
-  # check whether picked pu by checkov ..
+  # check whether picked pu by checkov/ploicy
   network_security_groups = {
     "aks-nsg" = {
       security_rules = {
