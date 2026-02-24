@@ -1,0 +1,142 @@
+# Drift Detection Pipeline
+# Runs on schedule to detect manual changes in Azure
+# that don't match Terraform state
+
+trigger: none
+pr: none
+
+schedules:
+  - cron: '0 6 * * 1-5'          # Every weekday at 6 AM UTC
+    displayName: 'Daily Drift Check'
+    branches:
+      include:
+        - main
+    always: true                   # Run even if no code changes
+
+parameters:
+  - name: deploymentTarget
+    displayName: 'What to check for drift?'
+    type: string
+    default: 'infra/platform'
+    values:
+      - infra/platform
+      - infra/appecom
+
+variables:
+  - name: terraformVersion
+    value: '1.14.5'
+  - name: workingDirectory
+    value: '$(System.DefaultWorkingDirectory)/${{ parameters.deploymentTarget }}/dev'
+  - group: terraform-credentials
+
+pool:
+  name: 'mylaptopagent'
+
+stages:
+  - stage: DriftDetection
+    displayName: 'Drift Detection - ${{ parameters.deploymentTarget }}'
+    jobs:
+      - job: CheckDrift
+        displayName: 'Check for Configuration Drift'
+        steps:
+          - checkout: self
+
+          - task: TerraformInstaller@1
+            displayName: 'Install Terraform'
+            inputs:
+              terraformVersion: $(terraformVersion)
+
+          - task: PowerShell@2
+            displayName: 'Terraform Init'
+            inputs:
+              targetType: 'inline'
+              script: |
+                Set-Location "$(workingDirectory)"
+                $env:ARM_CLIENT_ID = "$(ARM_CLIENT_ID)"
+                $env:ARM_CLIENT_SECRET = "$(ARM_CLIENT_SECRET)"
+                $env:ARM_TENANT_ID = "$(ARM_TENANT_ID)"
+                $env:ARM_SUBSCRIPTION_ID = "$(ARM_SUBSCRIPTION_ID)"
+
+                terraform init -input=false -upgrade=false
+                if ($LASTEXITCODE -ne 0) { exit 1 }
+
+          - task: PowerShell@2
+            displayName: 'Detect Drift'
+            inputs:
+              targetType: 'inline'
+              script: |
+                Set-Location "$(workingDirectory)"
+                $env:ARM_CLIENT_ID = "$(ARM_CLIENT_ID)"
+                $env:ARM_CLIENT_SECRET = "$(ARM_CLIENT_SECRET)"
+                $env:ARM_TENANT_ID = "$(ARM_TENANT_ID)"
+                $env:ARM_SUBSCRIPTION_ID = "$(ARM_SUBSCRIPTION_ID)"
+
+                $deployTarget = "${{ parameters.deploymentTarget }}"
+
+                # Build var-file args (same logic as your CI pipelines)
+                $tfVarArgs = @()
+                if ($deployTarget -eq "infra/platform") {
+                  $tfVarArgs += "-var-file=dev.tfvars"
+                } elseif (Test-Path "base.dev.tfvars") {
+                  $tfVarArgs += "-var-file=base.dev.tfvars"
+                  $appFiles = Get-ChildItem -Name *.dev.tfvars | Where-Object { $_ -ne "base.dev.tfvars" } | Sort-Object
+                  foreach ($f in $appFiles) { $tfVarArgs += "-var-file=$f" }
+                } elseif (Test-Path "dev.tfvars") {
+                  $tfVarArgs += "-var-file=dev.tfvars"
+                }
+
+                $planArgs = @("plan")
+                $planArgs += $tfVarArgs
+                $planArgs += @(
+                  "-var", "subscription_id=$(ARM_SUBSCRIPTION_ID)",
+                  "-var", "tenant_id=$(ARM_TENANT_ID)",
+                  "-input=false",
+                  "-detailed-exitcode"
+                )
+
+                Write-Host "╔═══════════════════════════════════════════════╗"
+                Write-Host "║         DRIFT DETECTION SCAN                 ║"
+                Write-Host "╠═══════════════════════════════════════════════╣"
+                Write-Host "║  Target : $deployTarget"
+                Write-Host "║  Time   : $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss UTC')"
+                Write-Host "╚═══════════════════════════════════════════════╝"
+                Write-Host ""
+
+                & terraform @planArgs
+                $exitCode = $LASTEXITCODE
+
+                if ($exitCode -eq 0) {
+                  Write-Host ""
+                  Write-Host "╔═══════════════════════════════════════════════╗"
+                  Write-Host "║  ✅ NO DRIFT DETECTED                        ║"
+                  Write-Host "║  Infrastructure matches Terraform code.      ║"
+                  Write-Host "╚═══════════════════════════════════════════════╝"
+
+                } elseif ($exitCode -eq 2) {
+                  Write-Host ""
+                  Write-Host "╔═══════════════════════════════════════════════╗"
+                  Write-Host "║  ⚠️  DRIFT DETECTED!                         ║"
+                  Write-Host "║  Someone made manual changes in Azure!       ║"
+                  Write-Host "╚═══════════════════════════════════════════════╝"
+                  Write-Host ""
+                  Write-Host "##vso[task.logissue type=warning]DRIFT DETECTED in $deployTarget!"
+                  Write-Host ""
+                  Write-Host "ACTION REQUIRED:"
+                  Write-Host "  Option 1: Run 'terraform apply' to revert Azure to match code"
+                  Write-Host "  Option 2: Update .tf files to match the manual changes"
+                  Write-Host ""
+                  Write-Host "Review the plan output above to see exactly what changed."
+
+                  # Optional: Send Teams notification
+                  # $webhookUrl = "$(TEAMS_WEBHOOK_URL)"
+                  # if ($webhookUrl) {
+                  #   $body = @{
+                  #     text = "⚠️ DRIFT DETECTED in $deployTarget/dev! Manual changes found in Azure. Pipeline: $(System.TeamFoundationCollectionUri)$(System.TeamProject)/_build/results?buildId=$(Build.BuildId)"
+                  #   } | ConvertTo-Json
+                  #   Invoke-RestMethod -Uri $webhookUrl -Method Post -Body $body -ContentType 'application/json'
+                  # }
+
+                } elseif ($exitCode -eq 1) {
+                  Write-Host "##vso[task.logissue type=error]Terraform plan failed during drift detection"
+                  exit 1
+                }
