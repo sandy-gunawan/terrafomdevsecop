@@ -38,25 +38,162 @@ pool:
   name: 'mylaptopagent'
 
 stages:
-  # ─── Stage 1: Secret scanning (DISABLED FOR NOW) ───
-  # - stage: SecretScan
-  #   displayName: 'Secret Scanning (GitLeaks)'
-  #   jobs:
-  #     - job: GitLeaks
-  #       displayName: 'Scan for Leaked Secrets'
-  #       steps:
-  #         - checkout: self
-  #           fetchDepth: 0
-  #         - task: PowerShell@2
-  #           displayName: 'Install & Run GitLeaks'
-  #           inputs:
-  #             targetType: 'inline'
-  #             script: |
-  #               Write-Host "GitLeaks scanning disabled for now"
+  # --- Stage 1: Secret Scanning ---
+  - stage: SecretScan
+    displayName: 'Secret Scanning (GitLeaks)'
+    jobs:
+      - job: GitLeaks
+        displayName: 'Scan for Leaked Secrets'
+        steps:
+          - checkout: self
+            fetchDepth: 0
+          - task: PowerShell@2
+            displayName: 'Install & Run GitLeaks'
+            inputs:
+              targetType: 'inline'
+              script: |
+                Write-Host "==================================="
+                Write-Host "SECRET SCANNING - GitLeaks"
+                Write-Host "==================================="
+                Write-Host "Scanning entire repository for hardcoded secrets..."
+                Write-Host ""
 
-  # ─── Stage 2: Terraform format + validate ───
+                # Install gitleaks if not present
+                $gitleaksPath = Get-Command gitleaks -ErrorAction SilentlyContinue
+                if (-not $gitleaksPath) {
+                  Write-Host "Gitleaks not found. Attempting installation..."
+                  Write-Host ""
+
+                  $installed = $false
+
+                  # --- Method 1: Try winget ---
+                  $wingetPath = Get-Command winget -ErrorAction SilentlyContinue
+                  if ($wingetPath -and -not $installed) {
+                    Write-Host "Trying winget install..."
+                    winget install -e --id Gitleaks.Gitleaks --accept-source-agreements --accept-package-agreements
+                    # Refresh PATH
+                    $env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User")
+                    $gitleaksCheck = Get-Command gitleaks -ErrorAction SilentlyContinue
+                    if ($gitleaksCheck) {
+                      Write-Host "Gitleaks installed via winget"
+                      $installed = $true
+                    } else {
+                      Write-Host "winget install did not place gitleaks on PATH, trying direct download..."
+                    }
+                  }
+
+                  # --- Method 2: Direct GitHub download ---
+                  if (-not $installed) {
+                    Write-Host "Downloading gitleaks from GitHub releases..."
+                    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+                    # Query the latest release tag from GitHub API
+                    try {
+                      $releaseInfo = Invoke-RestMethod -Uri "https://api.github.com/repos/gitleaks/gitleaks/releases/latest" -UseBasicParsing
+                      $version = $releaseInfo.tag_name -replace '^v', ''
+                      Write-Host "Latest gitleaks version: $version"
+                    } catch {
+                      $version = "8.18.4"
+                      Write-Host "Could not query GitHub API, falling back to v$version"
+                    }
+
+                    $zipName = "gitleaks_${version}_windows_amd64.zip"
+                    $url = "https://github.com/gitleaks/gitleaks/releases/download/v${version}/${zipName}"
+                    $zipPath = "$env:TEMP\gitleaks.zip"
+                    $extractPath = "$env:TEMP\gitleaks"
+
+                    Write-Host "Download URL: $url"
+
+                    try {
+                      Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
+                      Expand-Archive -Path $zipPath -DestinationPath $extractPath -Force
+                      $env:Path += ";$extractPath"
+
+                      $gitleaksCheck = Get-Command gitleaks -ErrorAction SilentlyContinue
+                      if ($gitleaksCheck) {
+                        Write-Host "Gitleaks v$version installed via direct download"
+                        $installed = $true
+                      }
+                    } catch {
+                      Write-Host "Download failed: $_"
+                    }
+                  }
+
+                  if (-not $installed) {
+                    Write-Host "##vso[task.logissue type=error]Failed to install gitleaks via any method"
+                    Write-Host ""
+                    Write-Host "MANUAL FIX OPTIONS:"
+                    Write-Host "  1. Install on agent: winget install Gitleaks.Gitleaks"
+                    Write-Host "  2. Install on agent: choco install gitleaks"
+                    Write-Host "  3. Download manually from https://github.com/gitleaks/gitleaks/releases"
+                    Write-Host "     and place gitleaks.exe somewhere on the system PATH"
+                    exit 1
+                  }
+                }
+
+                Write-Host ""
+                gitleaks version
+                Write-Host ""
+
+                # Create output directory
+                New-Item -ItemType Directory -Force -Path "$(Build.ArtifactStagingDirectory)" | Out-Null
+
+                # Run gitleaks
+                gitleaks detect --source . --verbose `
+                  --report-format json `
+                  --report-path "$(Build.ArtifactStagingDirectory)/gitleaks-report.json"
+
+                $exitCode = $LASTEXITCODE
+
+                if ($exitCode -ne 0) {
+                  Write-Host ""
+                  Write-Host "================================================="
+                  Write-Host "  [ALERT] SECRETS DETECTED IN REPOSITORY!        "
+                  Write-Host "================================================="
+                  Write-Host ""
+                  Write-Host "##vso[task.logissue type=error]Hardcoded secrets found in code!"
+                  Write-Host "##vso[task.logissue type=error]Pipeline BLOCKED - fix before proceeding."
+                  Write-Host ""
+
+                  # Show findings
+                  if (Test-Path "$(Build.ArtifactStagingDirectory)/gitleaks-report.json") {
+                    $findings = Get-Content "$(Build.ArtifactStagingDirectory)/gitleaks-report.json" | ConvertFrom-Json
+                    Write-Host "Findings:"
+                    Write-Host "-----------------------------------"
+                    foreach ($finding in $findings) {
+                      Write-Host "  File   : $($finding.File)"
+                      Write-Host "  Line   : $($finding.StartLine)"
+                      Write-Host "  Rule   : $($finding.RuleID)"
+                      Write-Host "  Match  : $($finding.Match)"
+                      Write-Host "  Commit : $($finding.Commit)"
+                      Write-Host "  Author : $($finding.Author)"
+                      Write-Host "  ---"
+                    }
+                    Write-Host ""
+                    Write-Host "HOW TO FIX:"
+                    Write-Host "  1. Remove the hardcoded secret from the file"
+                    Write-Host "  2. Move it to Azure DevOps Variable Group (terraform-credentials)"
+                    Write-Host "  3. Reference it as a pipeline variable"
+                    Write-Host "  4. If already committed, clean git history with BFG Repo-Cleaner"
+                  }
+                  exit 1
+                }
+
+                Write-Host ""
+                Write-Host "[PASS] No secrets found - scan passed"
+
+          - task: PublishPipelineArtifact@1
+            condition: always()
+            displayName: 'Publish Secret Scan Report'
+            inputs:
+              targetPath: '$(Build.ArtifactStagingDirectory)/gitleaks-report.json'
+              artifact: 'secret-scan-report'
+              publishLocation: 'pipeline'
+
+  # --- Stage 2: Terraform format + validate ---
   - stage: Validate
     displayName: 'Terraform Validation'
+    dependsOn: SecretScan
     jobs:
       - job: TerraformFormat
         displayName: 'Check Terraform Format'
@@ -141,7 +278,7 @@ stages:
                 }
                 Write-Host "Terraform configuration is valid"
 
-  # ─── Stage 3: Terraform Plan ───
+  # --- Stage 3: Terraform Plan ---
   - stage: Plan
     displayName: 'Terraform Plan'
     dependsOn: Validate
@@ -181,9 +318,9 @@ stages:
                   Write-Host "##vso[task.logissue type=error]Terraform init failed"
                   Write-Host ""
                   Write-Host "COMMON FIXES:"
-                  Write-Host "  1. Storage account doesn't exist → Create it (see workshop Part 4)"
-                  Write-Host "  2. 403 Permission error → Add 'Storage Blob Data Contributor' role"
-                  Write-Host "  3. DNS error → Check storage account name in backend config"
+                  Write-Host "  1. Storage account doesn't exist -> Create it (see workshop Part 4)"
+                  Write-Host "  2. 403 Permission error -> Add 'Storage Blob Data Contributor' role"
+                  Write-Host "  3. DNS error -> Check storage account name in backend config"
                   exit 1
                 }
                 Write-Host "Terraform backend initialized successfully"
@@ -200,7 +337,7 @@ stages:
                 $env:ARM_TENANT_ID = "$(ARM_TENANT_ID)"
                 $env:ARM_SUBSCRIPTION_ID = "$(ARM_SUBSCRIPTION_ID)"
 
-                # ─── Build var-file arguments as ARRAY ───
+                # --- Build var-file arguments as ARRAY ---
                 $varFilesParam = "${{ parameters.varFiles }}"
                 if ([string]::IsNullOrWhiteSpace($varFilesParam)) {
                   $tfVarArgs = @("-var-file=${{ parameters.environment }}.tfvars")
@@ -215,7 +352,7 @@ stages:
                   }
                 }
 
-                # ─── Build complete argument list as ARRAY ───
+                # --- Build complete argument list as ARRAY ---
                 $planArgs = @("plan")
                 $planArgs += $tfVarArgs
                 $planArgs += @(
@@ -226,7 +363,7 @@ stages:
                   "-detailed-exitcode"
                 )
 
-                # ─── Debug logging ───
+                # --- Debug logging ---
                 Write-Host "==================================="
                 Write-Host "TERRAFORM PLAN"
                 Write-Host "==================================="
@@ -238,7 +375,7 @@ stages:
                 Write-Host "==================================="
                 Write-Host ""
 
-                # ─── Verify var files exist before running ───
+                # --- Verify var files exist before running ---
                 foreach ($arg in $tfVarArgs) {
                   $varFile = $arg -replace '-var-file=', ''
                   if (!(Test-Path $varFile)) {
@@ -255,7 +392,7 @@ stages:
                 }
                 Write-Host ""
 
-                # ─── Execute using array splatting (NOT Invoke-Expression!) ───
+                # --- Execute using array splatting (NOT Invoke-Expression!) ---
                 & terraform @planArgs
                 $exitCode = $LASTEXITCODE
 
@@ -270,9 +407,9 @@ stages:
                   Write-Host "##vso[task.logissue type=error]Terraform plan failed"
                   Write-Host ""
                   Write-Host "COMMON FIXES:"
-                  Write-Host "  1. 'data' block not found → Deploy Platform Layer first (infra/platform)"
-                  Write-Host "  2. Authentication error → Check variable group 'terraform-credentials'"
-                  Write-Host "  3. Module error → Run 'terraform init -upgrade' locally"
+                  Write-Host "  1. 'data' block not found -> Deploy Platform Layer first (infra/platform)"
+                  Write-Host "  2. Authentication error -> Check variable group 'terraform-credentials'"
+                  Write-Host "  3. Module error -> Run 'terraform init -upgrade' locally"
                   exit 1
                 }
 
@@ -325,7 +462,7 @@ stages:
               artifact: 'plan-summary'
               publishLocation: 'pipeline'
 
-  # ─── Stage 4: Cost Estimation ───
+  # --- Stage 4: Cost Estimation ---
   - stage: CostEstimation
     displayName: 'Cost Estimation (Infracost)'
     dependsOn: Plan
