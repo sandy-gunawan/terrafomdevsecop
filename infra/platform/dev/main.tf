@@ -137,7 +137,7 @@ module "networking" {
       service_endpoints = ["Microsoft.Sql", "Microsoft.Storage"]
     }
   }
-
+  # check whether picked pu by checkov ..
   network_security_groups = {
     "aks-nsg" = {
       security_rules = {

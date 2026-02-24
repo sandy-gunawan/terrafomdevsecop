@@ -1,6 +1,6 @@
 # CI Pipeline - Terraform Plan
 # Runs on Pull Request to validate and plan infrastructure changes
-# Change to trigger
+# Stage Flow: SecretScan -> Validate -> SecurityScan -> Plan -> CostEstimation
 trigger: none
 
 pr: none
@@ -38,7 +38,9 @@ pool:
   name: 'mylaptopagent'
 
 stages:
-  # --- Stage 1: Secret Scanning ---
+  # =========================================================================
+  # Stage 1: Secret Scanning (GitLeaks)
+  # =========================================================================
   - stage: SecretScan
     displayName: 'Secret Scanning (GitLeaks)'
     jobs:
@@ -58,7 +60,6 @@ stages:
                 Write-Host "Scanning entire repository for hardcoded secrets..."
                 Write-Host ""
 
-                # Install gitleaks if not present
                 $gitleaksPath = Get-Command gitleaks -ErrorAction SilentlyContinue
                 if (-not $gitleaksPath) {
                   Write-Host "Gitleaks not found. Attempting installation..."
@@ -66,12 +67,10 @@ stages:
 
                   $installed = $false
 
-                  # --- Method 1: Try winget ---
                   $wingetPath = Get-Command winget -ErrorAction SilentlyContinue
                   if ($wingetPath -and -not $installed) {
                     Write-Host "Trying winget install..."
                     winget install -e --id Gitleaks.Gitleaks --accept-source-agreements --accept-package-agreements
-                    # Refresh PATH
                     $env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User")
                     $gitleaksCheck = Get-Command gitleaks -ErrorAction SilentlyContinue
                     if ($gitleaksCheck) {
@@ -82,12 +81,10 @@ stages:
                     }
                   }
 
-                  # --- Method 2: Direct GitHub download ---
                   if (-not $installed) {
                     Write-Host "Downloading gitleaks from GitHub releases..."
                     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-                    # Query the latest release tag from GitHub API
                     try {
                       $releaseInfo = Invoke-RestMethod -Uri "https://api.github.com/repos/gitleaks/gitleaks/releases/latest" -UseBasicParsing
                       $version = $releaseInfo.tag_name -replace '^v', ''
@@ -126,7 +123,6 @@ stages:
                     Write-Host "  1. Install on agent: winget install Gitleaks.Gitleaks"
                     Write-Host "  2. Install on agent: choco install gitleaks"
                     Write-Host "  3. Download manually from https://github.com/gitleaks/gitleaks/releases"
-                    Write-Host "     and place gitleaks.exe somewhere on the system PATH"
                     exit 1
                   }
                 }
@@ -135,13 +131,21 @@ stages:
                 gitleaks version
                 Write-Host ""
 
-                # Create output directory
                 New-Item -ItemType Directory -Force -Path "$(Build.ArtifactStagingDirectory)" | Out-Null
 
-                # Run gitleaks
-                gitleaks detect --source . --verbose `
-                  --report-format json `
-                  --report-path "$(Build.ArtifactStagingDirectory)/gitleaks-report.json"
+                $configPath = "$(Build.SourcesDirectory)/.gitleaks.toml"
+                if (Test-Path $configPath) {
+                  Write-Host "Using custom gitleaks config: $configPath"
+                  gitleaks detect --source . --verbose `
+                    --config $configPath `
+                    --report-format json `
+                    --report-path "$(Build.ArtifactStagingDirectory)/gitleaks-report.json"
+                } else {
+                  Write-Host "No custom config found, using default rules"
+                  gitleaks detect --source . --verbose `
+                    --report-format json `
+                    --report-path "$(Build.ArtifactStagingDirectory)/gitleaks-report.json"
+                }
 
                 $exitCode = $LASTEXITCODE
 
@@ -155,7 +159,6 @@ stages:
                   Write-Host "##vso[task.logissue type=error]Pipeline BLOCKED - fix before proceeding."
                   Write-Host ""
 
-                  # Show findings
                   if (Test-Path "$(Build.ArtifactStagingDirectory)/gitleaks-report.json") {
                     $findings = Get-Content "$(Build.ArtifactStagingDirectory)/gitleaks-report.json" | ConvertFrom-Json
                     Write-Host "Findings:"
@@ -190,7 +193,9 @@ stages:
               artifact: 'secret-scan-report'
               publishLocation: 'pipeline'
 
-  # --- Stage 2: Terraform format + validate ---
+  # =========================================================================
+  # Stage 2: Terraform format + validate
+  # =========================================================================
   - stage: Validate
     displayName: 'Terraform Validation'
     dependsOn: SecretScan
@@ -277,11 +282,172 @@ stages:
                   exit 1
                 }
                 Write-Host "Terraform configuration is valid"
+  # =========================================================================
+  # Stage 3: Security Scanning (NEW - between Validate and Plan)
+  # =========================================================================
+  - stage: SecurityScan
+    displayName: 'Security Scanning (Terraform)'
+    dependsOn: Validate
+    jobs:
+      - job: TfvarsScan
+        displayName: 'Scan tfvars for Hardcoded Secrets'
+        steps:
+          - checkout: self
+          - task: PowerShell@2
+            displayName: 'Scan tfvars for Hardcoded Secrets'
+            inputs:
+              targetType: 'inline'
+              script: |
+                Write-Host "==================================="
+                Write-Host "TERRAFORM SECRET SCANNER"
+                Write-Host "==================================="
+                Write-Host "Scanning all .tfvars files for hardcoded secrets..."
+                Write-Host ""
 
-  # --- Stage 3: Terraform Plan ---
+                $failed = $false
+
+                $forbiddenPatterns = @(
+                  @{ Name = "Password";          Regex = '(?i)(password|passwd|pwd)\s*=\s*"[^"]{4,}"' },
+                  @{ Name = "Secret/Key";        Regex = '(?i)(secret|api_key|apikey|access_key|private_key|account_key)\s*=\s*"[^"]{4,}"' },
+                  @{ Name = "Connection String"; Regex = '(?i)(connection_string|AccountKey|AccountName)\s*=\s*"[^"]{4,}"' },
+                  @{ Name = "Azure GUID";        Regex = '(?i)(subscription_id|tenant_id|client_id)\s*=\s*"[0-9a-f]{8}-[0-9a-f]{4}' },
+                  @{ Name = "Token";             Regex = '(?i)(token|bearer)\s*=\s*"[^"]{8,}"' },
+                  @{ Name = "Base64 Key";        Regex = '(?i)(key)\s*=\s*"[A-Za-z0-9+/=]{20,}"' }
+                )
+
+                $tfvarsFiles = Get-ChildItem -Path "$(Build.SourcesDirectory)" -Recurse -Filter "*.tfvars"
+
+                if ($tfvarsFiles.Count -eq 0) {
+                  Write-Host "No .tfvars files found - skipping"
+                  exit 0
+                }
+
+                foreach ($file in $tfvarsFiles) {
+                  Write-Host "Scanning: $($file.FullName)"
+                  $lines = Get-Content $file.FullName
+
+                  $lineNum = 0
+                  foreach ($line in $lines) {
+                    $lineNum++
+                    if ($line.TrimStart().StartsWith("#")) { continue }
+
+                    foreach ($pattern in $forbiddenPatterns) {
+                      if ($line -match $pattern.Regex) {
+                        $failed = $true
+                        Write-Host ""
+                        Write-Host "##vso[task.logissue type=error][BLOCKED] $($pattern.Name) found!"
+                        Write-Host "  File    : $($file.FullName)"
+                        Write-Host "  Line    : $lineNum"
+                        Write-Host "  Content : $($line.Trim())"
+                        Write-Host "  Fix     : Move this to Azure DevOps Variable Group 'terraform-credentials'"
+                      }
+                    }
+                  }
+                }
+
+                if ($failed) {
+                  Write-Host ""
+                  Write-Host "================================================="
+                  Write-Host "  [BLOCKED] HARDCODED SECRETS IN TFVARS FILES    "
+                  Write-Host "================================================="
+                  Write-Host ""
+                  Write-Host "HOW TO FIX:"
+                  Write-Host "  1. Remove the secret from the .tfvars file"
+                  Write-Host "  2. Add it to Variable Group: terraform-credentials"
+                  Write-Host "  3. Pass it via pipeline: -var 'name=`$(VARIABLE_NAME)'"
+                  Write-Host "  4. Or use TF_VAR_ environment variable in YAML"
+                  Write-Host ""
+                  Write-Host "EXAMPLE (in YAML):"
+                  Write-Host '  $env:TF_VAR_db_admin_password = "$(DB_ADMIN_PASSWORD)"'
+                  Write-Host ""
+                  exit 1
+                }
+
+                Write-Host ""
+                Write-Host "[PASS] No hardcoded secrets found in tfvars files"
+
+      - job: TerraformScanChecks
+        displayName: 'Terraform Security Best Practices'
+        steps:
+          - checkout: self
+          - task: PowerShell@2
+            displayName: 'Check Terraform Security Patterns'
+            inputs:
+              targetType: 'inline'
+              script: |
+                Write-Host "==================================="
+                Write-Host "TERRAFORM SECURITY BEST PRACTICES"
+                Write-Host "==================================="
+                Write-Host ""
+
+                $warnings = 0
+                $errors = 0
+
+                $tfFiles = Get-ChildItem -Path "$(Build.SourcesDirectory)/infra" -Recurse -Filter "*.tf"
+
+                foreach ($file in $tfFiles) {
+                  $lines = Get-Content $file.FullName
+                  $lineNum = 0
+
+                  foreach ($line in $lines) {
+                    $lineNum++
+                    if ($line.TrimStart().StartsWith("#")) { continue }
+
+                    if ($line -match '(?i)(password|secret)\s*=\s*"[^"]{4,}"') {
+                      if ($line -notmatch 'var\.' -and $line -notmatch 'sensitive') {
+                        Write-Host "##vso[task.logissue type=error][SECURITY] Hardcoded secret in .tf file"
+                        Write-Host "  File: $($file.FullName):$lineNum"
+                        Write-Host "  Line: $($line.Trim())"
+                        Write-Host "  Fix : Use a variable with sensitive = true"
+                        $errors++
+                      }
+                    }
+
+                    if ($line -match 'http://' -and $line -notmatch '#' -and $line -notmatch 'localhost') {
+                      Write-Host "##vso[task.logissue type=warning][SECURITY] HTTP used instead of HTTPS"
+                      Write-Host "  File: $($file.FullName):$lineNum"
+                      Write-Host "  Line: $($line.Trim())"
+                      $warnings++
+                    }
+
+                    if ($line -match '(?i)public_network_access_enabled\s*=\s*true') {
+                      Write-Host "##vso[task.logissue type=warning][SECURITY] Public network access enabled"
+                      Write-Host "  File: $($file.FullName):$lineNum"
+                      $warnings++
+                    }
+
+                    if ($line -match '(?i)(ssl_enforcement_enabled|minimum_tls_version)\s*=\s*(false|"TLS1_0"|"TLS1_1")') {
+                      Write-Host "##vso[task.logissue type=warning][SECURITY] Weak TLS/SSL configuration"
+                      Write-Host "  File: $($file.FullName):$lineNum"
+                      $warnings++
+                    }
+                  }
+                }
+
+                Write-Host ""
+                Write-Host "==================================="
+                Write-Host "SECURITY SCAN RESULTS"
+                Write-Host "==================================="
+                Write-Host "  Errors   : $errors"
+                Write-Host "  Warnings : $warnings"
+                Write-Host ""
+
+                if ($errors -gt 0) {
+                  Write-Host "##vso[task.logissue type=error]Security scan found $errors error(s) - pipeline BLOCKED"
+                  exit 1
+                }
+
+                if ($warnings -gt 0) {
+                  Write-Host "[WARN] $warnings warning(s) found - review recommended but not blocking"
+                } else {
+                  Write-Host "[PASS] No security issues found"
+                }
+  # =========================================================================
+  # Stage 4: Terraform Plan (CHANGED: dependsOn SecurityScan)
+  # =========================================================================
   - stage: Plan
     displayName: 'Terraform Plan'
-    dependsOn: Validate
+    dependsOn: SecurityScan
     jobs:
       - job: TerraformPlan
         displayName: 'Generate Terraform Plan'
@@ -337,7 +503,6 @@ stages:
                 $env:ARM_TENANT_ID = "$(ARM_TENANT_ID)"
                 $env:ARM_SUBSCRIPTION_ID = "$(ARM_SUBSCRIPTION_ID)"
 
-                # --- Build var-file arguments as ARRAY ---
                 $varFilesParam = "${{ parameters.varFiles }}"
                 if ([string]::IsNullOrWhiteSpace($varFilesParam)) {
                   $tfVarArgs = @("-var-file=${{ parameters.environment }}.tfvars")
@@ -352,7 +517,6 @@ stages:
                   }
                 }
 
-                # --- Build complete argument list as ARRAY ---
                 $planArgs = @("plan")
                 $planArgs += $tfVarArgs
                 $planArgs += @(
@@ -363,7 +527,6 @@ stages:
                   "-detailed-exitcode"
                 )
 
-                # --- Debug logging ---
                 Write-Host "==================================="
                 Write-Host "TERRAFORM PLAN"
                 Write-Host "==================================="
@@ -375,7 +538,6 @@ stages:
                 Write-Host "==================================="
                 Write-Host ""
 
-                # --- Verify var files exist before running ---
                 foreach ($arg in $tfVarArgs) {
                   $varFile = $arg -replace '-var-file=', ''
                   if (!(Test-Path $varFile)) {
@@ -392,7 +554,6 @@ stages:
                 }
                 Write-Host ""
 
-                # --- Execute using array splatting (NOT Invoke-Expression!) ---
                 & terraform @planArgs
                 $exitCode = $LASTEXITCODE
 
@@ -462,7 +623,9 @@ stages:
               artifact: 'plan-summary'
               publishLocation: 'pipeline'
 
-  # --- Stage 4: Cost Estimation ---
+  # =========================================================================
+  # Stage 5: Cost Estimation
+  # =========================================================================
   - stage: CostEstimation
     displayName: 'Cost Estimation (Infracost)'
     dependsOn: Plan
