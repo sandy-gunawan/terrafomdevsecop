@@ -13,6 +13,7 @@ location          = "indonesiacentral"
 
 
 
+
 # Governance
 cost_center    = "Platform-Dev"
 owner_email    = "devops@contoso.com"

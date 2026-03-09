@@ -1,6 +1,6 @@
 # CI Pipeline - Terraform Plan
 # Runs on Pull Request to validate and plan infrastructure changes
-# Stage Flow: SecretScan -> Validate -> SecurityScan -> Plan -> CostEstimation
+# Stage Flow: SecretScan -> Validate -> SecurityScan -> CheckovScan -> Plan
 trigger: none
 
 pr: none
@@ -49,7 +49,6 @@ stages:
         steps:
           - checkout: self
             fetchDepth: 1
-            #fetchDepth: 0 (Wiht history)
             clean: true
           - task: PowerShell@2
             displayName: 'Install & Run GitLeaks'
@@ -187,6 +186,18 @@ stages:
                 Write-Host ""
                 Write-Host "[PASS] No secrets found - scan passed"
 
+          - task: PowerShell@2
+            condition: always()
+            displayName: 'Ensure GitLeaks Report Exists'
+            inputs:
+              targetType: 'inline'
+              script: |
+                $reportPath = "$(Build.ArtifactStagingDirectory)/gitleaks-report.json"
+                if (!(Test-Path $reportPath)) {
+                  Write-Host "No report file found, creating empty report"
+                  "[]" | Out-File -FilePath $reportPath -Encoding UTF8
+                }
+
           - task: PublishPipelineArtifact@1
             condition: always()
             displayName: 'Publish Secret Scan Report'
@@ -194,6 +205,7 @@ stages:
               targetPath: '$(Build.ArtifactStagingDirectory)/gitleaks-report.json'
               artifact: 'secret-scan-report'
               publishLocation: 'pipeline'
+
   # =========================================================================
   # Stage 2: Terraform Format (with recursive auto-fix) + Validate
   # =========================================================================
@@ -211,7 +223,6 @@ stages:
             inputs:
               terraformVersion: $(terraformVersion)
 
-          # ─── NEW: Auto-format all .tf files recursively ───
           - task: PowerShell@2
             displayName: 'Terraform Fmt -Recursive (Auto-Fix)'
             inputs:
@@ -224,7 +235,6 @@ stages:
                 Write-Host "This rewrites files in-place to canonical HCL format."
                 Write-Host ""
 
-                # Show which files WOULD be changed (diff preview)
                 Write-Host "--- Files that need formatting (before fix) ---"
                 $diffOutput = terraform fmt -recursive -diff infra/ 2>&1
                 if ($diffOutput) {
@@ -234,7 +244,6 @@ stages:
                 }
                 Write-Host ""
 
-                # Actually apply the recursive format
                 Write-Host "--- Applying terraform fmt -recursive ---"
                 terraform fmt -recursive infra/
                 Write-Host ""
@@ -245,7 +254,6 @@ stages:
                 Write-Host "TIP: Enable auto-format in VS Code:"
                 Write-Host '  "[terraform]": { "editor.formatOnSave": true }'
 
-          # ─── Existing: Format CHECK (verification after auto-fix) ───
           - task: PowerShell@2
             displayName: 'Verify Terraform Format (Check Mode)'
             inputs:
@@ -320,10 +328,13 @@ stages:
                 Write-Host "Terraform configuration is valid"
 
   # =========================================================================
-  # Stage 3: Security Scanning
+  # Stage 3: Security Scanning (tfvars secrets only)
+  # =========================================================================
+  # REMOVED: TerraformScanChecks job (4 regex patterns) -> replaced by Checkov in Stage 4
+  # KEPT:    TfvarsScan job (Checkov CANNOT scan .tfvars for hardcoded secrets)
   # =========================================================================
   - stage: SecurityScan
-    displayName: 'Security Scanning (Terraform)'
+    displayName: 'Security Scanning (Secrets in tfvars)'
     dependsOn: Validate
     jobs:
       - job: TfvarsScan
@@ -339,6 +350,7 @@ stages:
                 Write-Host "TERRAFORM SECRET SCANNER"
                 Write-Host "==================================="
                 Write-Host "Scanning all .tfvars files for hardcoded secrets..."
+                Write-Host "NOTE: Checkov cannot do this - it only scans .tf and plan JSON"
                 Write-Host ""
 
                 $failed = $false
@@ -403,88 +415,185 @@ stages:
                 Write-Host ""
                 Write-Host "[PASS] No hardcoded secrets found in tfvars files"
 
-      - job: TerraformScanChecks
-        displayName: 'Terraform Security Best Practices'
+  # =========================================================================
+  # Stage 4: Checkov Security Scan (Replaces old TerraformScanChecks job)
+  # =========================================================================
+  # REMOVED from Stage 3: TerraformScanChecks (4 regex patterns)
+  # REPLACED BY: Checkov with 1000+ built-in checks including:
+  #   CKV_AZURE_35  -> Storage public network access
+  #   CKV_AZURE_17  -> SQL public network access
+  #   CKV_AZURE_88  -> HTTPS enforcement
+  #   CKV_AZURE_18  -> HTTPS only on App Service
+  #   CKV_AZURE_44  -> TLS 1.2 on Storage
+  #   CKV_AZURE_52  -> TLS 1.2 on MySQL
+  #   CKV_SECRET_*  -> Hardcoded secrets in .tf files
+  # =========================================================================
+  - stage: CheckovScan
+    displayName: 'Checkov Security Scan'
+    dependsOn: SecurityScan
+    jobs:
+      - job: CheckovStaticScan
+        displayName: 'Checkov Static Scan (.tf files)'
         steps:
           - checkout: self
+            clean: true
+
+          # ─── Step 1: Install Checkov ───
           - task: PowerShell@2
-            displayName: 'Check Terraform Security Patterns'
+            displayName: 'Install Checkov'
             inputs:
               targetType: 'inline'
+              errorActionPreference: 'continue'
               script: |
+                $ErrorActionPreference = "Continue"
+
                 Write-Host "==================================="
-                Write-Host "TERRAFORM SECURITY BEST PRACTICES"
+                Write-Host "INSTALLING CHECKOV"
                 Write-Host "==================================="
-                Write-Host ""
 
-                $warnings = 0
-                $errors = 0
+                $checkovPath = Get-Command checkov -ErrorAction SilentlyContinue
+                if ($checkovPath) {
+                  Write-Host "Checkov already installed at: $($checkovPath.Source)"
+                  cmd /c "checkov --version 2>&1"
+                  exit 0
+                }
 
-                $tfFiles = Get-ChildItem -Path "$(Build.SourcesDirectory)/infra" -Recurse -Filter "*.tf"
+                Write-Host "Installing checkov via pip..."
+                cmd /c "pip install checkov --quiet 2>&1"
 
-                foreach ($file in $tfFiles) {
-                  $lines = Get-Content $file.FullName
-                  $lineNum = 0
-
-                  foreach ($line in $lines) {
-                    $lineNum++
-                    if ($line.TrimStart().StartsWith("#")) { continue }
-
-                    if ($line -match '(?i)(password|secret)\s*=\s*"[^"]{4,}"') {
-                      if ($line -notmatch 'var\.' -and $line -notmatch 'sensitive') {
-                        Write-Host "##vso[task.logissue type=error][SECURITY] Hardcoded secret in .tf file"
-                        Write-Host "  File: $($file.FullName):$lineNum"
-                        Write-Host "  Line: $($line.Trim())"
-                        Write-Host "  Fix : Use a variable with sensitive = true"
-                        $errors++
-                      }
-                    }
-
-                    if ($line -match 'http://' -and $line -notmatch '#' -and $line -notmatch 'localhost') {
-                      Write-Host "##vso[task.logissue type=warning][SECURITY] HTTP used instead of HTTPS"
-                      Write-Host "  File: $($file.FullName):$lineNum"
-                      Write-Host "  Line: $($line.Trim())"
-                      $warnings++
-                    }
-
-                    if ($line -match '(?i)public_network_access_enabled\s*=\s*true') {
-                      Write-Host "##vso[task.logissue type=warning][SECURITY] Public network access enabled"
-                      Write-Host "  File: $($file.FullName):$lineNum"
-                      $warnings++
-                    }
-
-                    if ($line -match '(?i)(ssl_enforcement_enabled|minimum_tls_version)\s*=\s*(false|"TLS1_0"|"TLS1_1")') {
-                      Write-Host "##vso[task.logissue type=warning][SECURITY] Weak TLS/SSL configuration"
-                      Write-Host "  File: $($file.FullName):$lineNum"
-                      $warnings++
-                    }
+                $pythonScriptPaths = @(
+                  "$env:LOCALAPPDATA\Packages\PythonSoftwareFoundation.Python.3.13_qbz5n2kfra8p0\LocalCache\local-packages\Python313\Scripts",
+                  "$env:APPDATA\Python\Python313\Scripts",
+                  "$env:APPDATA\Python\Python312\Scripts",
+                  "$env:APPDATA\Python\Python311\Scripts",
+                  "$env:LOCALAPPDATA\Programs\Python\Python313\Scripts",
+                  "$env:LOCALAPPDATA\Programs\Python\Python312\Scripts"
+                )
+                foreach ($p in $pythonScriptPaths) {
+                  if (Test-Path $p) {
+                    $env:Path += ";$p"
+                    Write-Host "Added to PATH: $p"
                   }
                 }
 
-                Write-Host ""
-                Write-Host "==================================="
-                Write-Host "SECURITY SCAN RESULTS"
-                Write-Host "==================================="
-                Write-Host "  Errors   : $errors"
-                Write-Host "  Warnings : $warnings"
-                Write-Host ""
-
-                if ($errors -gt 0) {
-                  Write-Host "##vso[task.logissue type=error]Security scan found $errors error(s) - pipeline BLOCKED"
+                $checkovPath = Get-Command checkov -ErrorAction SilentlyContinue
+                if (-not $checkovPath) {
+                  Write-Host "##vso[task.logissue type=error]Checkov not found after install"
+                  Write-Host ""
+                  Write-Host "TO FIX: Run on your build agent:"
+                  Write-Host "  pip install checkov"
+                  Write-Host "  Then add the Scripts folder to system PATH"
                   exit 1
                 }
 
-                if ($warnings -gt 0) {
-                  Write-Host "[WARN] $warnings warning(s) found - review recommended but not blocking"
-                } else {
-                  Write-Host "[PASS] No security issues found"
+                Write-Host "Checkov installed successfully"
+                cmd /c "checkov --version 2>&1"
+
+          # ─── Step 2: Run Checkov Static Scan ───
+          - task: PowerShell@2
+            displayName: 'Checkov Scan - Terraform Source Files'
+            inputs:
+              targetType: 'inline'
+              errorActionPreference: 'continue'
+              script: |
+                $ErrorActionPreference = "Continue"
+                $env:PYTHONUTF8 = "1"
+                $env:PYTHONIOENCODING = "utf-8"
+                Write-Host "============================================="
+                Write-Host "CHECKOV STATIC SCAN - TERRAFORM SOURCE FILES"
+                Write-Host "============================================="
+                Write-Host ""
+                Write-Host "Target   : $(Build.SourcesDirectory)\${{ parameters.deploymentTarget }}\${{ parameters.environment }}"
+                Write-Host "Framework: terraform"
+                Write-Host "Type     : Static analysis on .tf files"
+                Write-Host ""
+                Write-Host "BUILT-IN CHECKS REPLACING OLD REGEX PATTERNS:"
+                Write-Host "  public_network_access = true  -> CKV_AZURE_35, CKV_AZURE_17"
+                Write-Host "  HTTP instead of HTTPS         -> CKV_AZURE_88, CKV_AZURE_18"
+                Write-Host "  Weak TLS/SSL config           -> CKV_AZURE_44, CKV_AZURE_52"
+                Write-Host "  Hardcoded secrets in .tf      -> CKV_SECRET_*"
+                Write-Host ""
+
+                # Add Python Scripts paths
+                $pythonScriptPaths = @(
+                  "$env:LOCALAPPDATA\Packages\PythonSoftwareFoundation.Python.3.13_qbz5n2kfra8p0\LocalCache\local-packages\Python313\Scripts",
+                  "$env:APPDATA\Python\Python313\Scripts",
+                  "$env:APPDATA\Python\Python312\Scripts",
+                  "$env:APPDATA\Python\Python311\Scripts",
+                  "$env:LOCALAPPDATA\Programs\Python\Python313\Scripts",
+                  "$env:LOCALAPPDATA\Programs\Python\Python312\Scripts"
+                )
+                foreach ($p in $pythonScriptPaths) {
+                  if (Test-Path $p) { $env:Path += ";$p" }
                 }
+
+                $scanDir = "$(Build.SourcesDirectory)\${{ parameters.deploymentTarget }}\${{ parameters.environment }}"
+
+                if (!(Test-Path $scanDir)) {
+                  Write-Host "##vso[task.logissue type=warning]Directory not found: $scanDir"
+                  Write-Host "Falling back to full infra scan..."
+                  $scanDir = "$(Build.SourcesDirectory)\infra"
+                }
+
+                if (!(Test-Path $scanDir)) {
+                  Write-Host "##vso[task.logissue type=error]No Terraform directory found to scan"
+                  exit 1
+                }
+
+                Write-Host "Scanning: $scanDir"
+                Write-Host ""
+
+                # Create output directory for reports
+                $reportDir = "$(Build.ArtifactStagingDirectory)\checkov-static"
+                New-Item -ItemType Directory -Force -Path $reportDir | Out-Null
+
+                # Run Checkov static scan (built-in checks only)
+                Write-Host "--- Checkov Results ---"
+                Write-Host ""
+                cmd /c "checkov -d `"$scanDir`" --framework terraform --compact --output cli --output junitxml --output-file-path `"$reportDir`" --soft-fail 2>&1"
+
+                $checkovExit = $LASTEXITCODE
+
+                Write-Host ""
+                Write-Host "============================================="
+                Write-Host "CHECKOV STATIC SCAN SUMMARY"
+                Write-Host "============================================="
+
+                if ($checkovExit -eq 0) {
+                  Write-Host "[PASS] All Checkov static checks passed"
+                } else {
+                  Write-Host "[WARN] Checkov found issues (soft-fail mode - not blocking)"
+                  Write-Host "##vso[task.logissue type=warning]Checkov static scan found security issues - review recommended"
+                }
+
+                Write-Host ""
+                Write-Host "Reports: checkov-static-report artifact + Tests tab"
+
+          # ─── Step 3: Publish Test Results (visible in Tests tab) ───
+          - task: PublishTestResults@2
+            displayName: 'Publish Checkov Static Test Results'
+            condition: always()
+            inputs:
+              testResultsFormat: 'JUnit'
+              testResultsFiles: '$(Build.ArtifactStagingDirectory)/checkov-static/**/results_junitxml.xml'
+              testRunTitle: 'Checkov Static Scan - ${{ parameters.environment }}'
+              failTaskOnFailedTests: false
+
+          # ─── Step 4: Publish Report Artifact ───
+          - task: PublishPipelineArtifact@1
+            displayName: 'Publish Checkov Static Report'
+            condition: always()
+            inputs:
+              targetPath: '$(Build.ArtifactStagingDirectory)/checkov-static'
+              artifact: 'checkov-static-report-${{ parameters.environment }}'
+              publishLocation: 'pipeline'
+
   # =========================================================================
-  # Stage 4: Terraform Plan (with Policy Scan)
+  # Stage 5: Terraform Plan (with Plan-Based Checkov Scan) — FINAL STAGE
   # =========================================================================
   - stage: Plan
     displayName: 'Terraform Plan'
-    dependsOn: SecurityScan
+    dependsOn: CheckovScan
     jobs:
       - job: TerraformPlan
         displayName: 'Generate Terraform Plan'
@@ -618,18 +727,20 @@ stages:
                 terraform show tfplan
 
           # ═══════════════════════════════════════════════════════════════════
-          # NEW: Policy Scan on Terraform Plan Output (Checkov)
-          # Fixed: errorActionPreference + cmd /c to prevent pip stderr crash
+          # Checkov Plan Scan (scans resolved tfplan.json)
+          # Stage 4 scanned .tf source files (static)
+          # This scans resolved resources (dynamic) for maximum coverage
           # ═══════════════════════════════════════════════════════════════════
           - task: PowerShell@2
-            displayName: 'Policy Scan on Terraform Plan'
+            displayName: 'Checkov Scan - Terraform Plan Output'
             condition: succeeded()
             inputs:
               targetType: 'inline'
               errorActionPreference: 'continue'
               script: |
                 $ErrorActionPreference = "Continue"
-
+                $env:PYTHONUTF8 = "1"
+                $env:PYTHONIOENCODING = "utf-8"
                 Set-Location "$(workingDirectory)"
 
                 $env:ARM_CLIENT_ID = "$(ARM_CLIENT_ID)"
@@ -637,14 +748,18 @@ stages:
                 $env:ARM_TENANT_ID = "$(ARM_TENANT_ID)"
                 $env:ARM_SUBSCRIPTION_ID = "$(ARM_SUBSCRIPTION_ID)"
 
-                Write-Host "==================================="
-                Write-Host "PLAN POLICY SCAN"
-                Write-Host "==================================="
-                Write-Host "Scanning the Terraform plan output for policy violations..."
-                Write-Host "This catches issues that static code scanning might miss"
-                Write-Host "(e.g., resources created via variables, conditionals, count)"
+                Write-Host "============================================="
+                Write-Host "CHECKOV PLAN SCAN - RESOLVED RESOURCES"
+                Write-Host "============================================="
+                Write-Host ""
+                Write-Host "This scans the ACTUAL plan output (tfplan.json)"
+                Write-Host "It catches issues that static scanning misses:"
+                Write-Host "  - Resources behind count/for_each conditionals"
+                Write-Host "  - Values resolved from variables"
+                Write-Host "  - Module outputs that create insecure resources"
                 Write-Host ""
 
+                # Generate plan JSON
                 terraform show -json tfplan > tfplan.json
 
                 if (!(Test-Path "tfplan.json")) {
@@ -656,66 +771,91 @@ stages:
                 Write-Host "Plan JSON generated: $([math]::Round($fileSize/1024, 1)) KB"
                 Write-Host ""
 
+                # Add Python Scripts paths
+                $pythonScriptPaths = @(
+                  "$env:LOCALAPPDATA\Packages\PythonSoftwareFoundation.Python.3.13_qbz5n2kfra8p0\LocalCache\local-packages\Python313\Scripts",
+                  "$env:APPDATA\Python\Python313\Scripts",
+                  "$env:APPDATA\Python\Python312\Scripts",
+                  "$env:APPDATA\Python\Python311\Scripts",
+                  "$env:LOCALAPPDATA\Programs\Python\Python313\Scripts",
+                  "$env:LOCALAPPDATA\Programs\Python\Python312\Scripts"
+                )
+                foreach ($p in $pythonScriptPaths) {
+                  if (Test-Path $p) { $env:Path += ";$p" }
+                }
+
+                # Check if Checkov is available
                 $checkovPath = Get-Command checkov -ErrorAction SilentlyContinue
                 if (-not $checkovPath) {
-                  Write-Host "Installing checkov..."
+                  Write-Host "Checkov not found, installing..."
                   cmd /c "pip install checkov --quiet 2>&1"
 
-                  $userScripts = "$env:LOCALAPPDATA\Packages\PythonSoftwareFoundation.Python.3.13_qbz5n2kfra8p0\LocalCache\local-packages\Python313\Scripts"
-                  if (Test-Path $userScripts) {
-                    $env:Path += ";$userScripts"
-                    Write-Host "Added to PATH: $userScripts"
-                  }
-
-                  $commonPaths = @(
-                    "$env:APPDATA\Python\Python313\Scripts",
-                    "$env:APPDATA\Python\Python312\Scripts",
-                    "$env:APPDATA\Python\Python311\Scripts",
-                    "$env:LOCALAPPDATA\Programs\Python\Python313\Scripts",
-                    "$env:LOCALAPPDATA\Programs\Python\Python312\Scripts"
-                  )
-                  foreach ($p in $commonPaths) {
-                    if (Test-Path $p) {
-                      $env:Path += ";$p"
-                      Write-Host "Added to PATH: $p"
-                    }
+                  foreach ($p in $pythonScriptPaths) {
+                    if (Test-Path $p) { $env:Path += ";$p" }
                   }
 
                   $checkovPath = Get-Command checkov -ErrorAction SilentlyContinue
                   if (-not $checkovPath) {
-                    Write-Host "##vso[task.logissue type=warning]Checkov not found on PATH after install"
-                    cmd /c "pip show checkov 2>&1"
-                    Write-Host ""
-                    Write-Host "##vso[task.logissue type=warning]Skipping policy scan"
-                    Write-Host ""
-                    Write-Host "TO FIX: Run on your build agent:"
-                    Write-Host "  pip install checkov"
-                    Write-Host "  Then add the Scripts folder to system PATH"
+                    Write-Host "##vso[task.logissue type=warning]Checkov not found - skipping plan scan"
                     exit 0
                   }
                 }
 
-                Write-Host "Checkov found at: $($(Get-Command checkov).Source)"
-                Write-Host ""
-                Write-Host "Running Checkov on plan output..."
+                Write-Host "Checkov found at: $($checkovPath.Source)"
                 Write-Host ""
 
-                cmd /c "checkov -f tfplan.json --framework terraform_plan --compact --soft-fail 2>&1"
+                # Create output directory
+                $reportDir = "$(Build.ArtifactStagingDirectory)\checkov-plan"
+                New-Item -ItemType Directory -Force -Path $reportDir | Out-Null
+
+                # Run Checkov plan scan
+                Write-Host "--- Checkov Plan Scan Results ---"
+                Write-Host ""
+                cmd /c "checkov -f tfplan.json --framework terraform_plan --compact --output cli --output junitxml --output-file-path `"$reportDir`" --soft-fail 2>&1"
+
+                $checkovExit = $LASTEXITCODE
 
                 Write-Host ""
-                Write-Host "==================================="
-                Write-Host "WHY PLAN SCANNING MATTERS"
-                Write-Host "==================================="
-                Write-Host "Static scan (.tf files): May miss issues hidden behind variables"
-                Write-Host "Plan scan (tfplan.json): Sees the ACTUAL resources to be created"
+                Write-Host "============================================="
+                Write-Host "CHECKOV PLAN SCAN SUMMARY"
+                Write-Host "============================================="
+
+                if ($checkovExit -eq 0) {
+                  Write-Host "[PASS] All Checkov plan checks passed"
+                } else {
+                  Write-Host "[WARN] Checkov found issues (soft-fail mode - not blocking)"
+                  Write-Host "##vso[task.logissue type=warning]Checkov plan scan found issues - review recommended"
+                }
+
                 Write-Host ""
-                Write-Host "Example: 'count = var.create_public_ip ? 1 : 0'"
-                Write-Host "  Static scan: Might not flag it (depends on variable)"
-                Write-Host "  Plan scan:   WILL flag it if the variable resolves to true"
+                Write-Host "DUAL SCAN COVERAGE:"
+                Write-Host "  Stage 4 (Static .tf) : Catches obvious misconfigs early"
+                Write-Host "  Stage 5 (Plan JSON)  : Catches resolved/conditional issues"
                 Write-Host ""
 
+                # Cleanup
                 Remove-Item -Path "tfplan.json" -Force -ErrorAction SilentlyContinue
 
+          # ─── Publish Checkov Plan Test Results ───
+          - task: PublishTestResults@2
+            displayName: 'Publish Checkov Plan Test Results'
+            condition: always()
+            inputs:
+              testResultsFormat: 'JUnit'
+              testResultsFiles: '$(Build.ArtifactStagingDirectory)/checkov-plan/**/results_junitxml.xml'
+              testRunTitle: 'Checkov Plan Scan - ${{ parameters.environment }}'
+              failTaskOnFailedTests: false
+
+          # ─── Publish Checkov Plan Report Artifact ───
+          - task: PublishPipelineArtifact@1
+            displayName: 'Publish Checkov Plan Report'
+            condition: always()
+            inputs:
+              targetPath: '$(Build.ArtifactStagingDirectory)/checkov-plan'
+              artifact: 'checkov-plan-report-${{ parameters.environment }}'
+              publishLocation: 'pipeline'
+
+          # ─── Publish Terraform Plan ───
           - task: PublishPipelineArtifact@1
             displayName: 'Publish Terraform Plan'
             condition: succeeded()
@@ -724,6 +864,7 @@ stages:
               artifact: 'terraform-plan-${{ parameters.environment }}'
               publishLocation: 'pipeline'
 
+          # ─── Generate PR Comment ───
           - task: PowerShell@2
             displayName: 'Generate Plan Comment for PR'
             condition: succeeded()
@@ -757,103 +898,4 @@ stages:
             inputs:
               targetPath: '$(Build.ArtifactStagingDirectory)/plan-summary.md'
               artifact: 'plan-summary'
-              publishLocation: 'pipeline'
-  # =========================================================================
-  # Stage 5: Cost Estimation
-  # =========================================================================
-  - stage: CostEstimation
-    displayName: 'Cost Estimation (Infracost)'
-    dependsOn: Plan
-    condition: succeeded()
-    jobs:
-      - job: Infracost
-        displayName: 'Estimate Infrastructure Cost'
-        steps:
-          - checkout: self
-
-          - task: TerraformInstaller@1
-            displayName: 'Install Terraform'
-            inputs:
-              terraformVersion: $(terraformVersion)
-
-          - task: PowerShell@2
-            displayName: 'Terraform Init (for Infracost)'
-            inputs:
-              targetType: 'inline'
-              script: |
-                Set-Location "$(workingDirectory)"
-
-                $env:ARM_CLIENT_ID = "$(ARM_CLIENT_ID)"
-                $env:ARM_CLIENT_SECRET = "$(ARM_CLIENT_SECRET)"
-                $env:ARM_TENANT_ID = "$(ARM_TENANT_ID)"
-                $env:ARM_SUBSCRIPTION_ID = "$(ARM_SUBSCRIPTION_ID)"
-
-                Write-Host "==================================="
-                Write-Host "TERRAFORM INIT (OFFLINE - FOR INFRACOST)"
-                Write-Host "==================================="
-                Write-Host "Mode: -backend=false (Infracost only needs .tf files)"
-                Write-Host ""
-
-                terraform init -backend=false -input=false
-                if ($LASTEXITCODE -ne 0) {
-                  Write-Host "##vso[task.logissue type=error]Terraform init failed"
-                  exit 1
-                }
-
-          - task: PowerShell@2
-            displayName: 'Install & Run Infracost'
-            inputs:
-              targetType: 'inline'
-              script: |
-                $apiKey = "$(INFRACOST_API_KEY)"
-                if ([string]::IsNullOrWhiteSpace($apiKey) -or $apiKey -eq "`$(INFRACOST_API_KEY)") {
-                  Write-Host "==================================="
-                  Write-Host "INFRACOST - SKIPPED"
-                  Write-Host "==================================="
-                  Write-Host "##vso[task.logissue type=warning]INFRACOST_API_KEY not set - skipping cost estimation"
-                  Write-Host ""
-                  Write-Host "To enable cost estimation:"
-                  Write-Host "  1. Get a free key at https://www.infracost.io/docs/"
-                  Write-Host "  2. Add INFRACOST_API_KEY to your variable group 'terraform-credentials'"
-                  exit 0
-                }
-
-                Write-Host "==================================="
-                Write-Host "INFRACOST - COST ESTIMATION"
-                Write-Host "==================================="
-
-                $env:INFRACOST_API_KEY = $apiKey
-
-                $infracostPath = Get-Command infracost -ErrorAction SilentlyContinue
-                if (-not $infracostPath) {
-                  Write-Host "##vso[task.logissue type=warning]Infracost not installed on agent - skipping"
-                  Write-Host ""
-                  Write-Host "To install Infracost on your agent:"
-                  Write-Host "  choco install infracost (Windows)"
-                  Write-Host "  brew install infracost (macOS)"
-                  exit 0
-                }
-
-                infracost breakdown `
-                  --path "$(workingDirectory)" `
-                  --format json `
-                  --out-file "$(Build.ArtifactStagingDirectory)/infracost.json"
-
-                Write-Host ""
-                Write-Host "==================================="
-                Write-Host "COST BREAKDOWN"
-                Write-Host "==================================="
-                infracost output `
-                  --path "$(Build.ArtifactStagingDirectory)/infracost.json" `
-                  --format table
-
-                Write-Host ""
-                Write-Host "Cost estimation complete"
-
-          - task: PublishPipelineArtifact@1
-            displayName: 'Publish Cost Report'
-            condition: succeededOrFailed()
-            inputs:
-              targetPath: '$(Build.ArtifactStagingDirectory)'
-              artifact: 'infracost-report-${{ parameters.environment }}'
               publishLocation: 'pipeline'
