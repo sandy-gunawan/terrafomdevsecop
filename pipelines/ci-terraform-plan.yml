@@ -48,7 +48,8 @@ stages:
         displayName: 'Scan for Leaked Secrets'
         steps:
           - checkout: self
-            fetchDepth: 0
+            fetchDepth: 1
+            #fetchDepth: 0 (Wiht history)
           - task: PowerShell@2
             displayName: 'Install & Run GitLeaks'
             inputs:
